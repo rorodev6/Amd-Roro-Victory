@@ -7,7 +7,7 @@ A Windows fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVI
 - The renderer defaults to balanced GPU relay, waits for texture uploads and gives pending textures more time to catch up. These changes target stray triangles and texture flicker. They may cost performance.
 - You can adjust streaming, texture replacement and the VRAM budget from F3. Choose **Save for next start** to apply restart-only options on the next launch.
 
-Build with `cargo build --locked --profile fast -p victory --features mimalloc`. Set `VICTORY_GAME_EXE` to your local executable, then run `Play-Roro.cmd` for Series S with low memory settings. This repository contains source code and does not ship game files.
+Build with `cargo build --locked --profile fast -p victory --features mimalloc`. Run `Play-Roro.cmd` for Series S with low memory settings. If it asks for a path, paste your game folder or the path to `game_scarlett_master.exe`. To save a local path, put it on the first line of `roro-game-path.txt` next to the launcher. This repository contains source code and does not ship game files.
 
 ### Motion and performance
 
