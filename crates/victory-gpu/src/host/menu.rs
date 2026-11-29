@@ -996,6 +996,16 @@ mod tests {
                     assert_eq!(about, ABOUT_IMPORT);
                 } else if at < ITEMS.len() && ITEMS[at].var == MFG {
                     assert_eq!(about, ABOUT_MFG);
+                } else if ITEMS.get(at).is_some_and(|item| matches!(
+                    item.var,
+                    "VICTORY_RELAY"
+                        | "VICTORY_TEXTURE_NO_WAIT"
+                        | "VICTORY_TEXTURE_CATCHUP"
+                        | "VICTORY_SHOW_AFTER"
+                        | "VICTORY_SHOW_NEW_LATER"
+                        | "VICTORY_VRAM_BUDGET_RAM_PERCENT"
+                )) {
+                    assert!(!about[0].is_empty());
                 } else {
                     assert!(about.iter().all(String::is_empty), "{about:?}");
                 }
