@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -86,6 +87,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     );
     let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
     let next = AtomicUsize::new(0);
+    let completed = Arc::new(AtomicUsize::new(0));
+    let _progress = crate::progress::Heartbeat::start("pipeline warm-up", Arc::clone(&completed), Some(all.len()));
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
@@ -105,6 +108,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             state.0.push(ms);
                             state.1 += usize::from(!there);
                             let count = state.0.len();
+                            completed.fetch_add(1, Ordering::Relaxed);
                             if count % 1000 == 0 {
                                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                             }
@@ -171,15 +175,19 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let _progress = crate::progress::Heartbeat::start("pipeline library", Arc::clone(&completed), Some(all.len()));
     std::thread::scope(|s| {
         for t in 0..threads {
             let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
-            let (count, made, total, dir) = (&count, &made, all.len(), &dir);
+            let (count, made, total, dir, completed) =
+                (&count, &made, all.len(), &dir, Arc::clone(&completed));
             s.spawn(move || {
                 known::make(dir, &these, |_, came| {
                     let Some((_, there)) = came else { return };
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+                    completed.fetch_add(1, Ordering::Relaxed);
                     if n.is_multiple_of(500) {
                         println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
                     }

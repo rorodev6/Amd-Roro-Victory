@@ -26,7 +26,7 @@ for %%I in ("!VICTORY_GAME_EXE!") do if /i not "%%~nxI"=="game_scarlett_master.e
 
 setlocal DisableDelayedExpansion
 set "VICTORY_FULLSCREEN=1"
-"%RoroVictoryExe%" play "%VICTORY_GAME_EXE%" --series-s --low-memory --dlss off --no-framegen-ready --fps 30 %*
+"%RoroVictoryExe%" play "%VICTORY_GAME_EXE%" --series-s --low-memory --dlss off --no-framegen-ready --fps 120 %*
 set "RoroExitCode=%errorlevel%"
 if not "%RoroExitCode%"=="0" (
   echo.

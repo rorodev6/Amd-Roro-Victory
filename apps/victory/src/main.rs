@@ -5,6 +5,7 @@
 
 mod census;
 mod inspect;
+mod progress;
 #[cfg(windows)]
 mod play;
 #[cfg(all(windows, feature = "diagnostics"))]

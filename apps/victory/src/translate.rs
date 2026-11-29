@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
@@ -402,7 +403,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
-    let done = AtomicUsize::new(0);
+    let done = Arc::new(AtomicUsize::new(0));
+    let processed = Arc::new(AtomicUsize::new(0));
+    let _progress = crate::progress::Heartbeat::start("shader translation", Arc::clone(&processed), None);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
     for root in &paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
@@ -430,534 +433,311 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                                         println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
                                     }
                                 }
-                                Err(why) => {
-                                    let mut failed = lock(&failed);
-                                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-        }
-    }
-    let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
-    println!(
-        "{} shaders in the cache, {} do not translate, {:.0} s",
-        done.load(Ordering::Relaxed),
-        failed.values().map(|f| f.0).sum::<usize>(),
-        started.elapsed().as_secs_f64()
-    );
-    for (why, (n, hash)) in failed {
-        println!("  {n:>5}  {why}  (e.g. {hash})");
-    }
-    Ok(())
-}
+                   -tçKh‘éì¶»§q«^tËš\×Ø\ØÚZWØ[[[Y\šXÊ
+H
+˜ÈOH	×ÉÊBˆZÙJÌ
+Bˆ˜ÛÛXİ
 
-fn translate(
-    source: &Source,
-    path: &Path,
-    seen: &Mutex<HashSet<blake3::Hash>>,
-    t: &mut Tally,
-    checks: &mut Checks,
-) {
-    let example = || format!("{}{}", path.display(), source.label());
-    let Some(bytes) = source.bytes() else {
-        return t.fail("corrupt record".into(), example);
-    };
-    // The hash a run's log names the shader by (`hash=` in "first bind",
-    // "shader does not translate", "host pipeline refused").
-    let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
-    // Diagnostics: `VICTORY_TRANSLATE_ONLY=<hash prefix>,...` translates
-    // those containers alone.
-    static ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let only = ONLY.get_or_init(|| {
-        std::env::var("VICTORY_TRANSLATE_ONLY")
-            .unwrap_or_default()
-            .split(',')
-            .map(|h| h.trim().to_lowercase())
-            .filter(|h| !h.is_empty())
-            .collect()
-    });
-    if !only.is_empty() && !only.iter().any(|o| hash.starts_with(o.as_str())) {
-        return;
-    }
-    let example = || format!("{}{} #{hash}", path.display(), source.label());
-    t.containers += 1;
-    let Ok(container) = Container::parse(&bytes) else {
-        return t.fail("no DXIL part (SM5 or older)".into(), example);
-    };
-    let Some(dxil) = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC)).map(|p| p.data) else {
-        return t.fail("no DXIL part (SM5 or older)".into(), example);
-    };
-    // `~`: the hash of the code alone; containers that differ only around
-    // it are translated once, the others listed as duplicates of it.
-    let code = blake3::hash(dxil);
-    let code8 = code.to_hex()[..8].to_owned();
-    let example = || format!("{} ~{code8}", example());
-    // `VICTORY_DUMP_MATCH=<dir>;<text>|<text>...`: the containers whose
-    // line holds one of the texts (a name, `#hash`), as the title has them.
-    if let Ok(spec) = std::env::var("VICTORY_DUMP_MATCH")
-        && let Some((dir, texts)) = spec.split_once(';')
-    {
-        let line = example();
-        if texts.split('|').any(|text| !text.is_empty() && line.contains(text)) {
-            let name: String = source
-                .label()
-                .chars()
-                .skip_while(|c| *c != ' ')
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .take(70)
-                .collect();
-            let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::write(std::path::Path::new(dir).join(format!("{name}.{hash}.cdxil")), &bytes[..]);
-        }
-    }
-    if !lock(seen).insert(code) {
-        t.duplicates += 1;
-        if t.list {
-            t.lines.push(format!("{}  duplicate", example()));
-        }
-        return;
-    }
-    let programs = match native_programs(dxil) {
-        Ok(p) => p,
-        Err(e) => return t.fail(e.to_string(), example),
-    };
-    // `VICTORY_FAIL_DUMP=<dir>`: the first 3 containers of each failure reason, as the title
-    // has them (`.cdxil`), to work on a translator gap offline
-    let dump = std::env::var_os("VICTORY_FAIL_DUMP");
-    let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, programs, &example, t, checks);
-    if let (Some(dir), Some(before)) = (dump, before) {
-        for (reason, (n, _)) in &t.failed {
-            let was = before.get(reason).copied().unwrap_or(0);
-            if *n > was && was < 3 {
-                let stem: String = reason.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(60).collect();
-                let _ = std::fs::create_dir_all(&dir);
-                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{stem}_{was}.cdxil")), &bytes[..]);
-            }
-        }
-    }
-}
+NÂˆ]ÈHİ™œÎ˜Ü™X]WÙ\—Ø[
+\ŠNÂˆ]ÈHİ™œÎÜš]Jİœ]”]›™]Ê\ŠKš›Ú[Š›Ü›X]JÛ˜[Y_KÚ\ÚK˜Ù[ŠJK	˜]\ÖË‹—JNÂˆBˆBˆYˆ[ØÚÊÙY[ŠKš[œÙ\
+ÛÙJHÂˆ™\XØ]\È
+ÏHNÂˆYˆ›\İÂˆ›[™\Ëœ\Ú
+›Ü›X]JßH\XØ]H‹^[\J
+JJNÂˆBˆ™]\›ÂˆBˆ]›ÙÜ˜[\ÈHX]Ú˜]]™WÜ›ÙÜ˜[\Ê[
+HÂˆÚÊ
+HOˆˆ\œŠJHOˆ™]\›ˆ™˜Z[
+K×Üİš[™Ê
+K^[\JKˆNÂˆËÈ’PÕÔ–WÑRSÑSTO\˜ˆHš\œİÈÛÛZ[™\œÈÙˆXXÚ˜Z[\™H™X\ÛÛ‹\ÈH]BˆËÈ\È[H
+˜Ù[
+KÈÛÜšÈÛˆH˜[œÛ]ÜˆØ\Ù™›[™Bˆ][\Hİ™[˜\—ÛÜÊ•’PÕÔ–WÑRSÑSTŠNÂˆ]™Y›Ü™NˆÜ[Û•™YSX\İš[™Ë\Ú^™OˆH[\˜\×Ü™YŠ
+K›X\
+ß™˜Z[Yš]\Š
+K›X\
+
+ËŠ_
+Ë˜ÛÛ™J
+K‹Œ
+JK˜ÛÛXİ
 
-fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
-    for p in programs {
-        t.programs += 1;
-        match victory_shader::spill::build(&p) {
-            Ok(program) => {
-                t.translated += 1;
-                t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
-                // Per-lane descriptors are traced on the per-lane form; its
-                // failure is listed after the resources' and I/O's.
-                let structured = structure::structure(&program);
-                let lanes = structured.as_ref().ok();
-                let res = match resource::track(&program, &p.layout, p.stage, lanes) {
-                    Ok(r) => {
-                        tally_resources(&p, &r, t);
-                        Some(r)
-                    }
-                    Err(ShaderError::Unsupported { offset, what }) => {
-                        t.fail(format!("resources: {what}"), || {
-                            format!("{} {:?} at {offset:#x}", example(), p.stage)
-                        });
-                        None
-                    }
-                    Err(e) => {
-                        t.fail(e.to_string(), || format!("{} {:?}", example(), p.stage));
-                        None
-                    }
-                };
-                let graphics = matches!(p.stage, HwStage::Vs | HwStage::Ps);
-                let compute = p.stage == HwStage::Cs;
-                let mut raised = None;
-                if graphics || compute || p.stage == HwStage::Ms {
-                    t.io_programs += usize::from(graphics);
-                    match io::raise(&program, &p) {
-                        Ok(r) => {
-                            if graphics {
-                                tally_io(&r, t);
-                            }
-                            raised = Some(r);
-                        }
-                        Err(ShaderError::Unsupported { offset, what }) => t
-                            .fail(format!("I/O: {what}"), || {
-                                format!("{} {:?} at {offset:#x}", example(), p.stage)
-                            }),
-                        Err(e) => t.fail(e.to_string(), || format!("{} {:?}", example(), p.stage)),
-                    }
-                }
-                let structured = match structured {
-                    Ok(s) => {
-                        tally_structured(&program, &s, t);
-                        Some(s)
-                    }
-                    Err(e) => {
-                        let reason = match e {
-                            ShaderError::Unsupported { what, .. } => format!("structure: {what}"),
-                            ShaderError::Isa { reason, .. } => format!("structure: {reason}"),
-                            e => e.to_string(),
-                        };
-                        t.fail(reason, || format!("{} {:?}", example(), p.stage));
-                        None
-                    }
-                };
-                if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
-                    let label = || format!("{} {:?}", example(), p.stage);
-                    *counter(t, p.stage, 0) += 1;
-                    match emit::emit(container, &p, &program, &s, &i, &r) {
-                        Ok(shader) => {
-                            census_line(&label(), &p, &program, &shader);
-                            *counter(t, p.stage, 1) += 1;
-                            check(shader, t, checks, label);
-                        }
-                        Err(ShaderError::Unsupported { offset, what }) => t
-                            .fail(format!("emit: {what}"), || {
-                                format!("{} at {offset:#x}", label())
-                            }),
-                        Err(e) => t.fail(format!("emit: {e}"), label),
-                    }
-                }
-            }
-            Err(e) => {
-                let reason = match e {
-                    ShaderError::Unsupported { what, .. } => format!("unsupported: {what}"),
-                    e => e.to_string(),
-                };
-                t.fail(reason, || format!("{} {:?}", example(), p.stage));
-            }
-        }
-    }
-}
+JNÂˆ˜[œÛ]WÜ›ÙÜ˜[\Ê	˜ÛÛZ[™\‹›ÙÜ˜[\Ë	™^[\KÚXÚÜÊNÂˆYˆ]
+ÛÛYJ\ŠKÛÛYJ™Y›Ü™JJHH
+[\™Y›Ü™JHÂˆ›Üˆ
+™X\ÛÛ‹
+‹ÊJH[ˆ	™˜Z[YÂˆ]Ø\ÈH™Y›Ü™K™Ù]
+™X\ÛÛŠK˜ÛÜYY
 
-/// `VICTORY_SHADER_CENSUS=<file>`: one line per emitted program, appended:
-/// its label, the console program's instructions by encoding class (a
-/// static count of the whole program, not of one thread's path), and the
-/// host module's instructions by kind (`emit::census::KINDS`).
-fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &emit::HostShader) {
-    use std::io::Write;
-    use victory_shader::gfx10::Fields;
-    static OUT: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
-    let Some(out) = OUT.get_or_init(|| {
-        let path = std::env::var_os("VICTORY_SHADER_CENSUS")?;
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
-        Some(Mutex::new(file))
-    }) else {
-        return;
-    };
-    let Some(census) = emit::census::take(&shader.dxil) else {
-        return;
-    };
-    // total, vector, scalar, descriptor loads, buffer and memory, image, LDS, control, other
-    let mut console = [0u32; 9];
-    for inst in p.blocks.iter().flat_map(|b| &b.insts) {
-        console[0] += 1;
-        let k = match &inst.fields {
-            Fields::Valu(_) => 1,
-            Fields::Sop { .. } => 2,
-            Fields::Smem { .. } => 3,
-            Fields::Buffer { .. } | Fields::Flat { .. } => 4,
-            Fields::Image { .. } => 5,
-            Fields::Ds { .. } => 6,
-            Fields::Sopp { .. } => 7,
-            _ => 8,
-        };
-        console[k] += 1;
-    }
-    let mut line = format!("{label}\twave64={}", u8::from(native.wave64));
-    for (name, n) in ["c_total", "c_valu", "c_sop", "c_smem", "c_buffer", "c_image", "c_ds", "c_sopp", "c_other"].iter().zip(console) {
-        line.push_str(&format!("\t{name}={n}"));
-    }
-    for (name, n) in emit::census::KINDS.iter().zip(census.counts) {
-        line.push_str(&format!("\t{name}={n}"));
-    }
-    line.push('\n');
-    let _ = lock(out).write_all(line.as_bytes());
-}
+K[Ü˜\ÛÜŠ
+NÂˆYˆ
+›ˆˆØ\È	‰ˆØ\ÈÈÂˆ]İ[Nˆİš[™ÈH™X\ÛÛ‹˜Ú\œÊ
+K›X\
+ßYˆËš\×Ø\ØÚZWØ[[[Y\šXÊ
+HÈÈH[ÙHÈ	×ÉÈJKZÙJŒ
+K˜ÛÛXİ
 
-/// Validates an emitted shader if asked to.
-fn check(
-    mut shader: emit::HostShader,
-    t: &mut Tally,
-    checks: &mut Checks,
-    label: impl Fn() -> String,
-) {
-    if let Some(keep) = &checks.keep {
-        lock(keep).push((label(), shader.clone()));
-    }
-    // With `--list`: a hash of the module and of what the host binds for it,
-    // to show which shaders a change to the translator touches.
-    if t.list {
-        let hash = blake3::hash(format!("{shader:?}").as_bytes()).to_hex();
-        t.lines.push(format!("{}  emitted {}", label(), &hash[..16]));
-    }
-    // `VICTORY_EMIT_DUMP` with `--list`: every emitted shader as a file.
-    if t.list
-        && let Ok(dir) = std::env::var("VICTORY_EMIT_DUMP")
-    {
-        let name: String = label()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
-        let _ = std::fs::write(
-            format!("{dir}/{}.dxil", &name[name.len().saturating_sub(100)..]),
-            &shader.dxil,
-        );
-    }
-    if let Some((h, stub_ps)) = &checks.host {
-        let made = match shader.stage {
-            HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
-            HwStage::Cs => h.compute_pipeline(&shader).map(drop),
-            HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
-            _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
-        };
-        match made {
-            Ok(()) => {
-                *counter(t, shader.stage, 3) += 1;
-                if t.list {
-                    t.lines.push(format!("{}  pipeline created", label()));
-                }
-            }
-            Err(e) => t.fail(format!("pipeline: {e}"), &label),
-        }
-    }
-    let Some(v) = checks.validator.as_mut() else {
-        if t.list && checks.host.is_none() {
-            t.lines.push(format!("{}  emitted", label()));
-        }
-        return;
-    };
-    match v.validate(&mut shader.dxil) {
-        Ok(()) => {
-            *counter(t, shader.stage, 2) += 1;
-            if t.list {
-                t.lines.push(format!("{}  validated", label()));
-            }
-        }
-        Err(text) => {
-            let first = text
-                .lines()
-                .find(|l| l.contains("error"))
-                .unwrap_or(text.lines().next().unwrap_or(""))
-                .to_owned();
-            if let Ok(dir) = std::env::var("VICTORY_EMIT_DUMP") {
-                let n = t
-                    .failed
-                    .get(&format!("validator: {first}"))
-                    .map_or(0, |f| f.0);
-                if n < 3 {
-                    let name = format!(
-                        "{dir}/{}_{n}",
-                        first
-                            .chars()
-                            .filter(char::is_ascii_alphanumeric)
-                            .take(40)
-                            .collect::<String>()
-                    );
-                    let _ = std::fs::write(format!("{name}.dxil"), &shader.dxil);
-                    let _ = std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()));
-                }
-            }
-            t.fail(format!("validator: {first}"), label);
-        }
-    }
-}
+NÂˆ]ÈHİ™œÎ˜Ü™X]WÙ\—Ø[
+	™\ŠNÂˆ]ÈHİ™œÎÜš]Jİœ]”]›™]Ê	™\ŠKš›Ú[Š›Ü›X]JÜİ[_WŞİØ\ßK˜Ù[ŠJK	˜]\ÖË‹—JNÂˆBˆBˆBŸB‚™›ˆ˜[œÛ]WÜ›ÙÜ˜[\ÊÛÛZ[™\ˆ	ÛÛZ[™\‹›ÙÜ˜[\Îˆ™XÏ˜]]™T›ÙÜ˜[O‹^[\Nˆ	™[ˆ›Š
+HOˆİš[™Ëˆ	›]][KÚXÚÜÎˆ	›]]ÚXÚÜÊHÂˆ›Üˆ[ˆ›ÙÜ˜[\ÈÂˆœ›ÙÜ˜[\È
+ÏHNÂˆX]ÚšXİÜWÜÚY\œÜ[˜Z[
+	œ
+HÂˆÚÊ›ÙÜ˜[JHOˆÂˆ˜[œÛ]Y
+ÏHNÂˆš[œİXİ[ÛœÈ
+ÏH›ÙÜ˜[K˜›ØÚÜËš]\Š
+K›X\
+Ÿ‹š[œİË›[Š
+JKœİ[N\Ú^™OŠ
+NÂˆËÈ\‹[[™H\ØÜš\ÜœÈ\™H˜XÙYÛˆH\‹[[™H›Ü›NÈ]ÂˆËÈ˜Z[\™H\È\İYY\ˆH™\Ûİ\˜Ù\ÉÈ[™KÓÉÜË‚ˆ]İXİ\™YHİXİ\™NœİXİ\™J	œ›ÙÜ˜[JNÂˆ][™\ÈHİXİ\™Y˜\×Ü™YŠ
+K›ÚÊ
+NÂˆ]™\ÈHX]Ú™\Ûİ\˜ÙN˜XÚÊ	œ›ÙÜ˜[K	œ›^[İ]œİYÙK[™\ÊHÂˆÚÊŠHOˆÂˆ[WÜ™\Ûİ\˜Ù\Ê	œ	œ‹
+NÂˆÛÛYJŠBˆBˆ\œŠÚY\‘\œ›Ü•[œİ\ÜYÈÙ™œÙ]Ú]JHOˆÂˆ™˜Z[
+›Ü›X]Jœ™\Ûİ\˜Ù\ÎˆİÚ]HŠKÂˆ›Ü›X]JßHÎßH]ÛÙ™œÙ]ˆŞH‹^[\J
+KœİYÙJBˆJNÂˆ›Û™BˆBˆ\œŠJHOˆÂˆ™˜Z[
+K×Üİš[™Ê
+K›Ü›X]JßHÎßH‹^[\J
+KœİYÙJJNÂˆ›Û™BˆBˆNÂˆ]Ü˜\XÜÈHX]Ú\ÈJœİYÙKÔİYÙN•œÈÔİYÙN”ÊNÂˆ]ÛÛ\]HHœİYÙHOHÔİYÙNÜÎÂˆ]]]˜Z\ÙYH›Û™NÂˆYˆÜ˜\XÜÈÛÛ\]HœİYÙHOHÔİYÙN“\ÈÂˆš[×Ü›ÙÜ˜[\È
+ÏH\Ú^™N™œ›ÛJÜ˜\XÜÊNÂˆX]Ú[Îœ˜Z\ÙJ	œ›ÙÜ˜[K	œ
+HÂˆÚÊŠHOˆÂˆYˆÜ˜\XÜÈÂˆ[WÚ[Ê	œ‹
+NÂˆBˆ˜Z\ÙYHÛÛYJŠNÂˆBˆ\œŠÚY\‘\œ›Ü•[œİ\ÜYÈÙ™œÙ]Ú]JHOˆˆ™˜Z[
+›Ü›X]J’KÓÎˆİÚ]HŠKÂˆ›Ü›X]JßHÎßH]ÛÙ™œÙ]ˆŞH‹^[\J
+KœİYÙJBˆJKˆ\œŠJHOˆ™˜Z[
+K×Üİš[™Ê
+K›Ü›X]JßHÎßH‹^[\J
+KœİYÙJJKˆBˆBˆ]İXİ\™YHX]ÚİXİ\™YÂˆÚÊÊHOˆÂˆ[WÜİXİ\™Y
+	œ›ÙÜ˜[K	œË
+NÂˆÛÛYJÊBˆBˆ\œŠJHOˆÂˆ]™X\ÛÛˆHX]ÚHÂˆÚY\‘\œ›Ü•[œİ\ÜYÈÚ]‹ˆHOˆ›Ü›X]JœİXİ\™NˆİÚ]HŠKˆÚY\‘\œ›Ü’\ØHÈ™X\ÛÛ‹‹ˆHOˆ›Ü›X]JœİXİ\™NˆÜ™X\ÛÛŸHŠKˆHOˆK×Üİš[™Ê
+KˆNÂˆ™˜Z[
+™X\ÛÛ‹›Ü›X]JßHÎßH‹^[\J
+KœİYÙJJNÂˆ›Û™BˆBˆNÂˆYˆ]
+ÛÛYJŠKÛÛYJJKÛÛYJÊJHH
+™\Ë˜Z\ÙYİXİ\™Y
+HÂˆ]X™[H›Ü›X]JßHÎßH‹^[\J
+KœİYÙJNÂˆ
+˜Ûİ[\ŠœİYÙK
+H
+ÏHNÂˆX]Ú[Z]™[Z]
+ÛÛZ[™\‹	œ	œ›ÙÜ˜[K	œË	šK	œŠHÂˆÚÊÚY\ŠHOˆÂˆÙ[œİ\×Û[™J	›X™[
 
-/// Emission counts of `stage`'s kind: 0 programs, 1 emitted, 2 validated,
-/// 3 pipelines.
-fn counter(t: &mut Tally, stage: HwStage, k: usize) -> &mut usize {
-    let [a, b, c, d] = match stage {
-        HwStage::Cs => [
-            &mut t.cs_programs,
-            &mut t.cs_emitted,
-            &mut t.cs_validated,
-            &mut t.cs_pipelines,
-        ],
-        HwStage::Ms => [
-            &mut t.ms_programs,
-            &mut t.ms_emitted,
-            &mut t.ms_validated,
-            &mut t.ms_pipelines,
-        ],
-        _ => [
-            &mut t.emit_programs,
-            &mut t.emitted,
-            &mut t.validated,
-            &mut t.pipelines,
-        ],
-    };
-    [a, b, c, d].into_iter().nth(k).expect("0 to 3")
-}
+K	œ	œ›ÙÜ˜[K	œÚY\ŠNÂˆ
+˜Ûİ[\ŠœİYÙKJH
+ÏHNÂˆÚXÚÊÚY\‹ÚXÚÜËX™[
+NÂˆBˆ\œŠÚY\‘\œ›Ü•[œİ\ÜYÈÙ™œÙ]Ú]JHOˆˆ™˜Z[
+›Ü›X]J™[Z]ˆİÚ]HŠKÂˆ›Ü›X]JßH]ÛÙ™œÙ]ˆŞH‹X™[
 
-fn tally_io(r: &io::Io, t: &mut Tally) {
-    t.io_raised += 1;
-    for (_, i) in &r.interps {
-        match i {
-            io::Interp::Interpolated { .. } => t.interpolated += 1,
-            io::Interp::Vertex { .. } => t.vertex_values += 1,
-            io::Interp::Weighted { .. } => t.interpolated += 1,
-        }
-    }
-    for e in &r.exports {
-        let kind = match e.target {
-            io::Target::Color(_) => "color",
-            io::Target::Depth => "depth",
-            io::Target::Null => "null",
-            io::Target::Position(_) => "position",
-            io::Target::Param { .. } => "param",
-            io::Target::Unread => "unread param",
-            io::Target::Primitive => "primitive",
-            io::Target::PrimitiveParam { .. } => "primitive param",
-        };
-        *t.exports.entry(kind).or_default() += 1;
-        t.compressed += usize::from(e.compressed);
-    }
-}
+JBˆJKˆ\œŠJHOˆ™˜Z[
+›Ü›X]J™[Z]ˆÙ_HŠKX™[
+KˆBˆBˆBˆ\œŠJHOˆÂˆ]™X\ÛÛˆHX]ÚHÂˆÚY\‘\œ›Ü•[œİ\ÜYÈÚ]‹ˆHOˆ›Ü›X]J[œİ\ÜYˆİÚ]HŠKˆHOˆK×Üİš[™Ê
+KˆNÂˆ™˜Z[
+™X\ÛÛ‹›Ü›X]JßHÎßH‹^[\J
+KœİYÙJJNÂˆBˆBˆBŸB‚‹ËËÈ’PÕÔ–WÔÒQT—ĞÑS”ÕTÏOš[O˜ˆÛ™H[™H\ˆ[Z]Y›ÙÜ˜[K\[™Y‚‹ËËÈ]ÈX™[HÛÛœÛÛH›ÙÜ˜[IÜÈ[œİXİ[ÛœÈH[˜ÛÙ[™ÈÛ\ÜÈ
+B‹ËËÈİ]XÈÛİ[ÙˆHÚÛH›ÙÜ˜[K›İÙˆÛ™H™XY	ÜÈ]
+K[™B‹ËËÈÜİ[Ù[IÜÈ[œİXİ[ÛœÈHÚ[™
+[Z]˜Ù[œİ\Î’ÒS‘Ø
+K‚™›ˆÙ[œİ\×Û[™JX™[ˆ	œİ‹˜]]™Nˆ	“˜]]™T›ÙÜ˜[Kˆ	š\”›ÙÜ˜[KÚY\ˆ	™[Z]’ÜİÚY\ŠHÂˆ\ÙHİš[Î•Üš]NÂˆ\ÙHšXİÜWÜÚY\™ÙL‘šY[ÎÂˆİ]XÈÕUˆİœŞ[˜Î“Û˜ÙSØÚÏÜ[Û]]^İ™œÎ‘š[OˆHİœŞ[˜Î“Û˜ÙSØÚÎ›™]Ê
+NÂˆ]ÛÛYJİ]
+HHÕU™Ù]ÛÜ—Ú[š]
+Âˆ]]Hİ™[˜\—ÛÜÊ•’PÕÔ–WÔÒQT—ĞÑS”ÕTÈŠOÎÂˆ]š[HHİ™œÎ“Ü[“Ü[ÛœÎ›™]Ê
+K˜Ü™X]JYJK˜\[™
+YJK›Ü[Š]
+K›ÚÊ
+OÎÂˆÛÛYJ]]^›™]Êš[JJBˆJH[ÙHÂˆ™]\›ÂˆNÂˆ]ÛÛYJÙ[œİ\ÊHH[Z]˜Ù[œİ\ÎZÙJ	œÚY\‹™[
+H[ÙHÂˆ™]\›ÂˆNÂˆËÈİ[™XİÜ‹ØØ[\‹\ØÜš\ÜˆØYËY™™\ˆ[™Y[[ÜK[XYÙKËÛÛ›Ûİ\‚ˆ]]]ÛÛœÛÛHHÌLÌÈWNÂˆ›Üˆ[œİ[ˆ˜›ØÚÜËš]\Š
+K™›]ÛX\
+Ÿ	˜‹š[œİÊHÂˆÛÛœÛÛVÌH
+ÏHNÂˆ]ÈHX]Ú	š[œİ™šY[ÈÂˆšY[Î•˜[JÊHOˆKˆšY[Î”ÛÜÈ‹ˆHOˆ‹ˆšY[Î”ÛY[HÈ‹ˆHOˆËˆšY[ÎY™™\ˆÈ‹ˆHšY[Î‘›]È‹ˆHOˆˆšY[Î’[XYÙHÈ‹ˆHOˆKˆšY[Î‘ÈÈ‹ˆHOˆ‹ˆšY[Î”ÛÜÈ‹ˆHOˆËˆÈOˆˆNÂˆÛÛœÛÛVÚ×H
+ÏHNÂˆBˆ]]][™HH›Ü›X]JÛX™[WØ]™M^ßH‹N™œ›ÛJ˜]]™KØ]™M
+JNÂˆ›Üˆ
+˜[YKŠH[ˆÈ˜×İİ[‹˜×İ˜[H‹˜×ÜÛÜ‹˜×ÜÛY[H‹˜×ØY™™\ˆ‹˜×Ú[XYÙH‹˜×ÙÈ‹˜×ÜÛÜ‹˜×Ûİ\ˆ—Kš]\Š
+Kš\
+ÛÛœÛÛJHÂˆ[™Kœ\ÚÜİŠ	™›Ü›X]J—Û˜[Y_O^ÛŸHŠJNÂˆBˆ›Üˆ
+˜[YKŠH[ˆ[Z]˜Ù[œİ\Î’ÒS‘Ëš]\Š
+Kš\
+Ù[œİ\Ë˜Ûİ[ÊHÂˆ[™Kœ\ÚÜİŠ	™›Ü›X]J—Û˜[Y_O^ÛŸHŠJNÂˆBˆ[™Kœ\Ú
+	×‰ÊNÂˆ]ÈHØÚÊİ]
+KÜš]WØ[
+[™K˜\×Ø]\Ê
+JNÂŸB‚‹ËËÈ˜[Y]\È[ˆ[Z]YÚY\ˆYˆ\ÚÙYË‚™›ˆÚXÚÊˆ]]ÚY\ˆ[Z]’ÜİÚY\‹ˆˆ	›]][KˆÚXÚÜÎˆ	›]]ÚXÚÜËˆX™[ˆ[\›Š
+HOˆİš[™ËŠHÂˆYˆ]ÛÛYJÙY\
+HH	˜ÚXÚÜËšÙY\ÂˆØÚÊÙY\
+Kœ\Ú
 
-fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
-    t.tracked += 1;
-    t.scalar += r.scalar.len();
-    t.dynamic += r.scalar.iter().filter(|s| s.1.dynamic.is_some()).count();
-    let address = |load| r.scalar.iter().find(|s| s.0 == load).map(|s| s.1);
-    let mut traced = HashSet::new();
-    for leaf in r.descriptors.iter().flat_map(|d| d.source.leaves()) {
-        let a = match *leaf {
-            resource::Source::Loaded { load, .. } | resource::Source::Fetched { load, .. } => {
-                t.loaded += 1;
-                address(load)
-            }
-            resource::Source::Built { address, .. } => {
-                t.built += 1;
-                t.dynamic += usize::from(address.dynamic.is_some());
-                Some(address)
-            }
-            resource::Source::Constant(_) => {
-                t.constant += 1;
-                None
-            }
-            resource::Source::Phi { .. }
-            | resource::Source::Select { .. }
-            | resource::Source::Lanes { .. }
-            | resource::Source::LanePhi { .. } => {
-                unreachable!("leaves are no phis, selects or per-lane choices")
-            }
-        };
-        // Heaps hold dynamic resources, which no used entry lists; code
-        // tables are no root parameter.
-        if let Some(a) = a
-            && a.param != resource::CODE
-            && !matches!(
-                p.layout[a.param].root,
-                RootType::ResourceHeap | RootType::SamplerHeap
-            )
-        {
-            traced.insert(p.layout[a.param].user_data);
-        }
-    }
-    // Root constants are listed as a CBV, read straight from the SGPRs.
-    traced.extend(
-        r.params
-            .iter()
-            .map(|&(_, param, _)| &p.layout[param])
-            .filter(|l| l.root == RootType::Constants)
-            .map(|l| l.user_data),
-    );
-    let listed: HashSet<u8> = p.used.iter().map(|u| u.user_data).collect();
-    t.used += p.used.len();
-    // Immediate samplers are literals in the code: the distinct sampler
-    // values (decoded) are matched against the listed entries, which do not
-    // say which value is whose.
-    let mut values: Vec<emit::StaticSampler> = Vec::new();
-    for d in r
-        .descriptors
-        .iter()
-        .filter(|d| d.role == resource::Role::Sampler)
-    {
-        for leaf in d.source.leaves() {
-            if let resource::Source::Constant(words) = leaf
-                && let Ok(w) = <[u32; 4]>::try_from(&words[..words.len().min(4)])
-            {
-                let s = emit::StaticSampler::from_words(w);
-                if !values.contains(&s) {
-                    values.push(s);
-                }
-            }
-        }
-    }
-    // Engines often declare equal samplers at several registers, so equal
-    // values may stand for several entries, but never more values than
-    // entries.
-    let immediate = p
-        .used
-        .iter()
-        .filter(|u| u.root == RootType::ImmediateSampler)
-        .count();
-    let samplers_match = !values.is_empty() && values.len() <= immediate;
-    let matched = |u: &&victory_shader::UsedResource| {
-        if u.root == RootType::ImmediateSampler {
-            samplers_match
-        } else {
-            traced.contains(&u.user_data)
-        }
-    };
-    for u in p.used.iter().filter(|u| !matched(u)) {
-        *t.untraced_used
-            .entry(format!("{:?} via {:?}", u.kind, u.root))
-            .or_default() += 1;
-    }
-    t.unlisted += traced.difference(&listed).count();
-}
+X™[
 
-fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Tally) {
-    t.structured += 1;
-    for (block, guards) in program.blocks.iter().zip(&s.guards) {
-        t.vector += block
-            .insts
-            .iter()
-            .filter(|i| i.read(ir::Reg::S(ir::EXEC)).is_some())
-            .count();
-        for &g in guards.iter().flatten() {
-            t.guarded += 1;
-            let support = s.bools.support(g);
-            t.opaque += usize::from(support.iter().any(|a| matches!(a, Atom::Opaque(_))));
-        }
-    }
-    for exit in &s.exits {
-        if let LaneExit::Branch { when, .. } = *exit {
-            if s.bools
-                .support(when)
-                .iter()
-                .all(|a| matches!(a, Atom::Uniform(_)))
-            {
-                t.uniform_branches += 1;
-            } else {
-                t.lane_branches += 1;
-            }
-        }
-    }
-}
+KÚY\‹˜ÛÛ™J
+JJNÂˆBˆËÈÚ]K[\İˆH\ÚÙˆH[Ù[H[™ÙˆÚ]HÜİš[™È›Üˆ]ˆËÈÈÚİÈÚXÚÚY\œÈHÚ[™ÙHÈH˜[œÛ]ÜˆİXÚ\Ë‚ˆYˆ›\İÂˆ]\ÚH›ZÙLÎš\Ú
+›Ü›X]JÜÚY\ßHŠK˜\×Ø]\Ê
+JK×Ú^
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+NÂˆ›[™\Ëœ\Ú
+›Ü›X]JßH[Z]YßH‹X™[
 
-#[cfg(test)]
-mod tests {
-    /// Shader dumps are game-derived, so a dump directory in the repo is refused.
-    #[test]
-    fn emit_dump_inside_repo_is_refused() {
-        // SAFETY: no other test in this binary touches the environment.
-        unsafe { std::env::set_var("VICTORY_EMIT_DUMP", env!("CARGO_MANIFEST_DIR")) };
-        let missing = std::env::temp_dir().join("victory-translate-no-such-dir");
-        let err = super::run(vec![missing], false, false, false, Some(1)).unwrap_err();
-        // SAFETY: as above; unset so a later test's `run` is not refused.
-        unsafe { std::env::remove_var("VICTORY_EMIT_DUMP") };
-        assert!(
-            matches!(
-                err.downcast_ref(),
-                Some(victory_core::PolicyError::InsideRepo { .. })
-            ),
-            "{err}"
-        );
-    }
-}
+K	š\ÚË‹ŒM—JJNÂˆBˆËÈ’PÕÔ–WÑSRUÑSTÚ]K[\İˆ]™\H[Z]YÚY\ˆ\ÈHš[K‚ˆYˆ›\İˆ	‰ˆ]ÚÊ\ŠHHİ™[˜\Š•’PÕÔ–WÑSRUÑSTŠBˆÂˆ]˜[YNˆİš[™ÈHX™[
+
+Bˆ˜Ú\œÊ
+Bˆ›X\
+ßYˆËš\×Ø\ØÚZWØ[[[Y\šXÊ
+HÈÈH[ÙHÈ	×ÉÈJBˆ˜ÛÛXİ
+
+NÂˆ]ÈHİ™œÎÜš]Jˆ›Ü›X]JÙ\ŸKŞßK™[‹	›˜[YVÛ˜[YK›[Š
+KœØ]\˜][™×ÜİXŠL
+K‹—JKˆ	œÚY\‹™[ˆ
+NÂˆBˆYˆ]ÛÛYJ
+İX—ÜÊJHH	˜ÚXÚÜËšÜİÂˆ]XYHHX]ÚÚY\‹œİYÙHÂˆÔİYÙN•œÈOˆœ\[[™J	œÚY\‹İX—ÜÊK›X\
+›Ü
+KˆÔİYÙNÜÈOˆ˜ÛÛ\]WÜ\[[™J	œÚY\ŠK›X\
+›Ü
+KˆÔİYÙN“\ÈOˆ›Y\ÚÜ\[[™J	œÚY\‹İX—ÜÊK›X\
+›Ü
+KˆÈOˆÜİœİX—İœÊ	œÚY\ŠK˜[™İ[Šœßœ\[[™J	œË	œÚY\ŠK›X\
+›Ü
+JKˆNÂˆX]ÚXYHÂˆÚÊ
+
+JHOˆÂˆ
+˜Ûİ[\ŠÚY\‹œİYÙKÊH
+ÏHNÂˆYˆ›\İÂˆ›[™\Ëœ\Ú
+›Ü›X]JßH\[[™HÜ™X]Y‹X™[
+
+JJNÂˆBˆBˆ\œŠJHOˆ™˜Z[
+›Ü›X]Jœ\[[™NˆÙ_HŠK	›X™[
+KˆBˆBˆ]ÛÛYJŠHHÚXÚÜË˜[Y]Ü‹˜\×Û]]
+
+H[ÙHÂˆYˆ›\İ	‰ˆÚXÚÜËšÜİš\×Û›Û™J
+HÂˆ›[™\Ëœ\Ú
+›Ü›X]JßH[Z]Y‹X™[
+
+JJNÂˆBˆ™]\›ÂˆNÂˆX]Ú‹˜[Y]J	›]]ÚY\‹™[
+HÂˆÚÊ
+
+JHOˆÂˆ
+˜Ûİ[\ŠÚY\‹œİYÙKŠH
+ÏHNÂˆYˆ›\İÂˆ›[™\Ëœ\Ú
+›Ü›X]JßH˜[Y]Y‹X™[
+
+JJNÂˆBˆBˆ\œŠ^
+HOˆÂˆ]š\œİH^ˆ›[™\Ê
+Bˆ™š[™
+˜ÛÛZ[œÊ™\œ›ÜˆŠJBˆ[Ü˜\ÛÜŠ^›[™\Ê
+K›™^
+
+K[Ü˜\ÛÜŠˆŠJBˆ×ÛİÛ™Y
+
+NÂˆYˆ]ÚÊ\ŠHHİ™[˜\Š•’PÕÔ–WÑSRUÑSTŠHÂˆ]ˆHˆ™˜Z[Yˆ™Ù]
+	™›Ü›X]J˜[Y]ÜˆÙš\œİHŠJBˆ›X\ÛÜŠŸ‹Œ
+NÂˆYˆˆÈÂˆ]˜[YHH›Ü›X]JˆÙ\ŸKŞßWŞÛŸH‹ˆš\œİˆ˜Ú\œÊ
+Bˆ™š[\ŠÚ\š\×Ø\ØÚZWØ[[[Y\šXÊBˆZÙJ
+Bˆ˜ÛÛXİİš[™ÏŠ
+Bˆ
+NÂˆ]ÈHİ™œÎÜš]J›Ü›X]JÛ˜[Y_K™[ŠK	œÚY\‹™[
+NÂˆ]ÈHİ™œÎÜš]J›Ü›X]JÛ˜[Y_KŠK›Ü›X]JßWİ^H‹X™[
+
+JJNÂˆBˆBˆ™˜Z[
+›Ü›X]J˜[Y]ÜˆÙš\œİHŠKX™[
+NÂˆBˆBŸB‚‹ËËÈ[Z\ÜÚ[ÛˆÛİ[ÈÙˆİYÙX	ÜÈÚ[™ˆ›ÙÜ˜[\ËH[Z]Yˆ˜[Y]Y‹ËËÈÈ\[[™\Ë‚™›ˆÛİ[\Šˆ	›]][KİYÙNˆÔİYÙKÎˆ\Ú^™JHOˆ	›]]\Ú^™HÂˆ]ØK‹ËHHX]ÚİYÙHÂˆÔİYÙNÜÈOˆÂˆ	›]]˜Ü×Ü›ÙÜ˜[\Ëˆ	›]]˜Ü×Ù[Z]Yˆ	›]]˜Ü×İ˜[Y]Yˆ	›]]˜Ü×Ü\[[™\ËˆKˆÔİYÙN“\ÈOˆÂˆ	›]]›\×Ü›ÙÜ˜[\Ëˆ	›]]›\×Ù[Z]Yˆ	›]]›\×İ˜[Y]Yˆ	›]]›\×Ü\[[™\ËˆKˆÈOˆÂˆ	›]]™[Z]Ü›ÙÜ˜[\Ëˆ	›]]™[Z]Yˆ	›]]˜[Y]Yˆ	›]]œ\[[™\ËˆKˆNÂˆØK‹ËKš[×Ú]\Š
+K›
+ÊK™^Xİ
+ŒÈÈŠBŸB‚™›ˆ[WÚ[Êˆ	š[Î’[Ëˆ	›]][JHÂˆš[×Ü˜Z\ÙY
+ÏHNÂˆ›Üˆ
+ËJH[ˆ	œ‹š[\œÈÂˆX]ÚHÂˆ[Î’[\œ’[\œÛ]YÈ‹ˆHOˆš[\œÛ]Y
+ÏHKˆ[Î’[\œ•™\^È‹ˆHOˆ™\^İ˜[Y\È
+ÏHKˆ[Î’[\œ•ÙZYÚYÈ‹ˆHOˆš[\œÛ]Y
+ÏHKˆBˆBˆ›ÜˆH[ˆ	œ‹™^ÜÈÂˆ]Ú[™HX]ÚK\™Ù]Âˆ[Î•\™Ù]ÛÛÜŠÊHOˆ˜ÛÛÜˆ‹ˆ[Î•\™Ù]‘\Oˆ™\‹ˆ[Î•\™Ù]“[Oˆ›[‹ˆ[Î•\™Ù]”ÜÚ][ÛŠÊHOˆœÜÚ][Ûˆ‹ˆ[Î•\™Ù]”\˜[HÈ‹ˆHOˆœ\˜[H‹ˆ[Î•\™Ù]•[œ™XYOˆ[œ™XY\˜[H‹ˆ[Î•\™Ù]”š[Z]]™HOˆœš[Z]]™H‹ˆ[Î•\™Ù]”š[Z]]™T\˜[HÈ‹ˆHOˆœš[Z]]™H\˜[H‹ˆNÂˆ
+™^ÜË™[JÚ[™
+K›Ü—ÙY˜][
+
+H
+ÏHNÂˆ˜ÛÛ\™\ÜÙY
+ÏH\Ú^™N™œ›ÛJK˜ÛÛ\™\ÜÙY
+NÂˆBŸB‚™›ˆ[WÜ™\Ûİ\˜Ù\Êˆ	“˜]]™T›ÙÜ˜[Kˆ	œ™\Ûİ\˜ÙN”™\Ûİ\˜Ù\Ëˆ	›]][JHÂˆ˜XÚÙY
+ÏHNÂˆœØØ[\ˆ
+ÏH‹œØØ[\‹›[Š
+NÂˆ™[˜[ZXÈ
+ÏH‹œØØ[\‹š]\Š
+K™š[\ŠßËŒK™[˜[ZXËš\×ÜÛÛYJ
+JK˜Ûİ[
+
+NÂˆ]Y™\ÜÈHØY‹œØØ[\‹š]\Š
+K™š[™
+ßËŒOHØY
+K›X\
+ßËŒJNÂˆ]]]˜XÙYH\ÚÙ]›™]Ê
+NÂˆ›ÜˆXYˆ[ˆ‹™\ØÜš\ÜœËš]\Š
+K™›]ÛX\
+œÛİ\˜ÙK›X]™\Ê
+JHÂˆ]HHX]Ú
+›XYˆÂˆ™\Ûİ\˜ÙN”Ûİ\˜ÙN“ØYYÈØY‹ˆH™\Ûİ\˜ÙN”Ûİ\˜ÙN‘™]ÚYÈØY‹ˆHOˆÂˆ›ØYY
+ÏHNÂˆY™\ÜÊØY
+BˆBˆ™\Ûİ\˜ÙN”Ûİ\˜ÙNZ[ÈY™\ÜË‹ˆHOˆÂˆ˜Z[
+ÏHNÂˆ™[˜[ZXÈ
+ÏH\Ú^™N™œ›ÛJY™\ÜË™[˜[ZXËš\×ÜÛÛYJ
+JNÂˆÛÛYJY™\ÜÊBˆBˆ™\Ûİ\˜ÙN”Ûİ\˜ÙNÛÛœİ[
+ÊHOˆÂˆ˜ÛÛœİ[
+ÏHNÂˆ›Û™BˆBˆ™\Ûİ\˜ÙN”Ûİ\˜ÙN”HÈ‹ˆBˆ™\Ûİ\˜ÙN”Ûİ\˜ÙN”Ù[XİÈ‹ˆBˆ™\Ûİ\˜ÙN”Ûİ\˜ÙN“[™\ÈÈ‹ˆBˆ™\Ûİ\˜ÙN”Ûİ\˜ÙN“[™THÈ‹ˆHOˆÂˆ[œ™XXÚX›HJ›X]™\È\™H›È\ËÙ[XİÈÜˆ\‹[[™HÚÚXÙ\ÈŠBˆBˆNÂˆËÈX\ÈÛ[˜[ZXÈ™\Ûİ\˜Ù\ËÚXÚ›È\ÙY[H\İÎÈÛÙBˆËÈX›\È\™H›È›Ûİ\˜[Y]\‹‚ˆYˆ]ÛÛYJJHHBˆ	‰ˆKœ\˜[HOH™\Ûİ\˜ÙNÓÑBˆ	‰ˆ[X]Ú\ÈJˆ›^[İ]ØKœ\˜[WKœ›Ûİˆ›Ûİ\N”™\Ûİ\˜ÙRX\›Ûİ\N”Ø[\\’X\ˆ
+BˆÂˆ˜XÙYš[œÙ\
+›^[İ]ØKœ\˜[WK\Ù\—Ù]JNÂˆBˆBˆËÈ›ÛİÛÛœİ[È\™H\İY\ÈHĞ•‹™XYİ˜ZYÚœ›ÛHHÑÔœË‚ˆ˜XÙY™^[™
+ˆ‹œ\˜[\Âˆš]\Š
+Bˆ›X\
+	ŠË\˜[KÊ_	œ›^[İ]Ü\˜[WJBˆ™š[\Šœ›ÛİOH›Ûİ\NÛÛœİ[ÊBˆ›X\
+\Ù\—Ù]JKˆ
+NÂˆ]\İYˆ\ÚÙ]NˆH\ÙYš]\Š
+K›X\
+_K\Ù\—Ù]JK˜ÛÛXİ
+
+NÂˆ\ÙY
+ÏH\ÙY›[Š
+NÂˆËÈ[[YYX]HØ[\\œÈ\™H]\˜[È[ˆHÛÙNˆH\İ[˜İØ[\\‚ˆËÈ˜[Y\È
+XÛÙY
+H\™HX]ÚYYØZ[œİH\İY[šY\ËÚXÚÈ›İˆËÈØ^HÚXÚ˜[YH\ÈÚÜÙK‚ˆ]]]˜[Y\Îˆ™XÏ[Z]”İ]XÔØ[\\ˆH™XÎ›™]Ê
+NÂˆ›Üˆ[ˆ‚ˆ™\ØÜš\ÜœÂˆš]\Š
+Bˆ™š[\Šœ›ÛHOH™\Ûİ\˜ÙN”›ÛN”Ø[\\ŠBˆÂˆ›ÜˆXYˆ[ˆœÛİ\˜ÙK›X]™\Ê
+HÂˆYˆ]™\Ûİ\˜ÙN”Ûİ\˜ÙNÛÛœİ[
+ÛÜ™ÊHHXY‚ˆ	‰ˆ]ÚÊÊHHİLÌÈOWÙœ›ÛJ	ÛÜ™ÖË‹ÛÜ™Ë›[Š
+K›Z[Š
+WJBˆÂˆ]ÈH[Z]”İ]XÔØ[\\™œ›ÛWİÛÜ™ÊÊNÂˆYˆ]˜[Y\Ë˜ÛÛZ[œÊ	œÊHÂˆ˜[Y\Ëœ\Ú
+ÊNÂˆBˆBˆBˆBˆËÈ[™Ú[™\ÈÙ[ˆXÛ\™H\]X[Ø[\\œÈ]Ù]™\˜[™YÚ\İ\œËÛÈ\]X[ˆËÈ˜[Y\ÈX^Hİ[™›ÜˆÙ]™\˜[[šY\Ë]™]™\ˆ[Ü™H˜[Y\È[‚ˆËÈ[šY\Ë‚ˆ][[YYX]HHˆ\ÙYˆš]\Š
+Bˆ™š[\Š_Kœ›ÛİOH›Ûİ\N’[[YYX]TØ[\\ŠBˆ˜Ûİ[
+
+NÂˆ]Ø[\\œ×ÛX]ÚH]˜[Y\Ëš\×Ù[\J
+H	‰ˆ˜[Y\Ë›[Š
+HH[[YYX]NÂˆ]X]ÚYHNˆ	‰šXİÜWÜÚY\•\ÙY™\Ûİ\˜Ù_ÂˆYˆKœ›ÛİOH›Ûİ\N’[[YYX]TØ[\\ˆÂˆØ[\\œ×ÛX]ÚˆH[ÙHÂˆ˜XÙY˜ÛÛZ[œÊ	K\Ù\—Ù]JBˆBˆNÂˆ›ÜˆH[ˆ\ÙYš]\Š
+K™š[\Š_[X]ÚY
+JJHÂˆ
+[˜XÙYİ\ÙYˆ™[J›Ü›X]JÎßHšXHÎßH‹KšÚ[™Kœ›Ûİ
+JBˆ›Ü—ÙY˜][
+
+H
+ÏHNÂˆBˆ[›\İY
+ÏH˜XÙY™Y™™\™[˜ÙJ	›\İY
+K˜Ûİ[
+
+NÂŸB‚™›ˆ[WÜİXİ\™Y
+›ÙÜ˜[Nˆ	š\”›ÙÜ˜[KÎˆ	œİXİ\™N”İXİ\™Yˆ	›]][JHÂˆœİXİ\™Y
+ÏHNÂˆ›Üˆ
+›ØÚËİX\™ÊH[ˆ›ÙÜ˜[K˜›ØÚÜËš]\Š
+Kš\
+	œË™İX\™ÊHÂˆ™XİÜˆ
+ÏH›ØÚÂˆš[œİÂˆš]\Š
+Bˆ™š[\Š_Kœ™XY
+\”™YÎ”Ê\‘VPÊJKš\×ÜÛÛYJ
+JBˆ˜Ûİ[
+
+NÂˆ›Üˆ	™È[ˆİX\™Ëš]\Š
+K™›][Š
+HÂˆ™İX\™Y
+ÏHNÂˆ]İ\ÜHË˜›ÛÛËœİ\Ü
+ÊNÂˆ›Ü\]YH
+ÏH\Ú^™N™œ›ÛJİ\Üš]\Š
+K˜[J_X]Ú\ÈJK]ÛN“Ü\]YJÊJJJNÂˆBˆBˆ›Üˆ^][ˆ	œË™^]ÈÂˆYˆ][™Q^]œ˜[˜ÚÈÚ[‹‹ˆHH
+™^]ÂˆYˆË˜›ÛÛÂˆœİ\Ü
+Ú[ŠBˆš]\Š
+Bˆ˜[
+_X]Ú\ÈJK]ÛN•[šY›Ü›JÊJJBˆÂˆ[šY›Ü›WØœ˜[˜Ú\È
+ÏHNÂˆH[ÙHÂˆ›[™WØœ˜[˜Ú\È
+ÏHNÂˆBˆBˆBŸB‚™›ˆØÚÏŠNˆ	“]]^ŠHOˆİœŞ[˜Î“]]^İX\™	×ËˆÂˆK›ØÚÊ
+K[Ü˜\ÛÜ—Ù[ÙJ_Kš[×Ú[›™\Š
+JBŸB‚ˆÖØÙ™Ê\İ
+WB›[Ù\İÈÂˆËËÈÚY\ˆ[\È\™HØ[YKY\š]™YÛÈH[\\™XİÜH[ˆH™\È\È™Y\ÙY‚ˆÖİ\İBˆ›ˆ[Z]Ù[\Ú[œÚYWÜ™\×Ú\×Ü™Y\ÙY
+
+HÂˆËÈĞQ‘UNˆ›Èİ\ˆ\İ[ˆ\Èš[˜\HİXÚ\ÈH[š\›Û›Y[‚ˆ[œØY™HÈİ™[œÙ]İ˜\Š•’PÕÔ–WÑSRUÑST‹[ˆJĞT‘Ó×ÓPS’Q‘TÕÑTˆŠJHNÂˆ]Z\ÜÚ[™ÈHİ™[[\Ù\Š
+Kš›Ú[ŠšXİÜK]˜[œÛ]K[›Ë\İXÚY\ˆŠNÂˆ]\œˆHİ\\œ[Š™XÈVÛZ\ÜÚ[™×K˜[ÙK˜[ÙK˜[ÙKÛÛYJJJK[Ü˜\Ù\œŠ
+NÂˆËÈĞQ‘UNˆ\ÈX›İ™NÈ[œÙ]ÛÈH]\ˆ\İ	ÜÈ[˜\È›İ™Y\ÙY‚ˆ[œØY™HÈİ™[œ™[[İ™Wİ˜\Š•’PÕÔ–WÑSRUÑSTŠHNÂˆ\ÜÙ\JˆX]Ú\ÈJˆ\œ‹™İÛ˜Ø\İÜ™YŠ
+KˆÛÛYJšXİÜWØÛÜ™N”ÛXŞQ\œ›Ü’[œÚYT™\ÈÈ‹ˆJBˆ
+KˆÙ\œŸH‚ˆ
+NÂˆBŸB

@@ -11,12 +11,13 @@
 //! see the title's own.
 
 use std::sync::OnceLock;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F1};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F1, VK_F8};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
@@ -48,18 +49,50 @@ pub(super) fn shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
 }
 
-/// F1 was pressed since the last call, with one of our windows in front.
-fn pressed() -> bool {
-    static DOWN: AtomicBool = AtomicBool::new(false);
-    // SAFETY: a plain query.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F1)) } < 0;
-    if DOWN.swap(down, Ordering::Relaxed) || !down {
-        return false;
-    }
-    let mut process = 0;
-    // SAFETY: plain queries; room for the answer.
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-    process == std::process::id()
+/// F1/F8 edges collected off the render thread so a short press is not lost
+/// when the game presents slowly.
+fn key_presses() -> &'static Arc<std::sync::Mutex<std::collections::VecDeque<u16>>> {
+    static PRESSES: OnceLock<Arc<std::sync::Mutex<std::collections::VecDeque<u16>>>> = OnceLock::new();
+    PRESSES.get_or_init(|| {
+        let presses = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let worker_presses = Arc::clone(&presses);
+        let _ = std::thread::Builder::new().name("panel hotkeys".into()).spawn(move || {
+            const WATCHED: [u16; 2] = [VK_F1, VK_F8];
+            let mut was_down = [false; WATCHED.len()];
+            loop {
+                std::thread::sleep(Duration::from_millis(10));
+                let mut process = 0;
+                // SAFETY: plain queries; room for the answer.
+                unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+                let ours = process == std::process::id();
+                for (i, &key) in WATCHED.iter().enumerate() {
+                    // SAFETY: a plain query.
+                    let down = ours && unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
+                    if down && !was_down[i] {
+                        let mut presses = worker_presses.lock().unwrap_or_else(|e| e.into_inner());
+                        if presses.len() < 8 {
+                            presses.push_back(key);
+                        }
+                    }
+                    was_down[i] = down;
+                }
+            }
+        });
+        presses
+    })
+}
+
+fn pressed(key: u16) -> bool {
+    let mut presses = key_presses().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(index) = presses.iter().position(|&pressed| pressed == key) else { return false };
+    presses.remove(index);
+    true
+}
+
+/// Whether the read-only developer console is shown (F8).
+fn console_shown() -> &'static AtomicBool {
+    static SHOWN: OnceLock<AtomicBool> = OnceLock::new();
+    SHOWN.get_or_init(|| AtomicBool::new(crate::switch::on("VICTORY_DEV_CONSOLE")))
 }
 
 /// A box's characters in a line, and lines.
@@ -207,6 +240,71 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
     ]
 }
 
+#[derive(Clone, Copy)]
+struct MemorySample {
+    at: Instant,
+    private: u64,
+}
+
+/// A small rolling sample. Growth is a signal to inspect, not proof of a leak.
+fn private_growth() -> Option<(u64, i128)> {
+    static SAMPLES: OnceLock<std::sync::Mutex<std::collections::VecDeque<MemorySample>>> = OnceLock::new();
+    let now = Instant::now();
+    let (_, private) = process_memory();
+    let samples = SAMPLES.get_or_init(Default::default);
+    let mut samples = samples.lock().unwrap_or_else(|e| e.into_inner());
+    if samples.back().is_none_or(|s| now.duration_since(s.at) >= Duration::from_secs(2)) {
+        samples.push_back(MemorySample { at: now, private });
+    }
+    while samples.len() > 1 && now.duration_since(samples.front().expect("sample exists").at) > Duration::from_secs(60) {
+        samples.pop_front();
+    }
+    let first = *samples.front()?;
+    let age = now.duration_since(first.at).as_secs();
+    (age >= 55).then_some((age, private as i128 - first.private as i128))
+}
+
+fn console_line(line: &str) -> String {
+    line.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | ':' | '/' | '-') {
+                c.to_ascii_uppercase()
+            } else {
+                ' '
+            }
+        })
+        .take(COLUMNS as usize)
+        .collect()
+}
+
+/// Read-only runtime, GPU, memory-trend, and recent warning information.
+fn console_text(c: &[f64; COUNTERS], ms: f64, host: &Host) -> Vec<String> {
+    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let (working, private) = process_memory();
+    let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
+    let mut lines = vec![
+        "VICTORY DEV CONSOLE F8".to_owned(),
+        format!("FPS {:.1} FRAME {:.1} MS", 1e3 / ms.max(0.001), ms),
+        format!("GPU {:.1} COPY {:.1} MS", (ms - c[1] / 1e3).max(0.0), c[5] / 1e3),
+        format!("DRAWS {:.0} DROPPED {:.0}", c[10], c[8]),
+        match private_growth() {
+            Some((age, delta)) => format!("COMMIT {:.1}GB {:+.0}MB/{age}S", gb(private), delta as f64 / (1 << 20) as f64),
+            None => format!("COMMIT {:.1}GB TREND WARMING", gb(private)),
+        },
+        format!("RESIDENT {:.1}GB", gb(working)),
+        format!("VRAM {:.1}/{:.1}GB SHARED {:.1}", gb(used), gb(budget), gb(shared)),
+        "RECENT WARNINGS / ERRORS".to_owned(),
+    ];
+    let events = victory_core::logging::recent_warnings(2);
+    if events.is_empty() {
+        lines.push("NO WARNINGS RECORDED".to_owned());
+        lines.push("F1 STATS  F8 CLOSE  F3 SETTINGS".to_owned());
+    } else {
+        lines.extend(events.into_iter().map(|event| console_line(&event)));
+    }
+    lines
+}
+
 /// The buffers of a box that size and format.
 struct Buffers {
     shape: Shape,
@@ -338,10 +436,23 @@ impl Panel {
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and no more.)
     pub(super) fn frame(&mut self, line: bool) {
-        if pressed() {
-            shown().fetch_xor(true, Ordering::Relaxed);
+        if pressed(VK_F1) {
+            let was_console = console_shown().swap(false, Ordering::Relaxed);
+            if was_console {
+                shown().store(true, Ordering::Relaxed);
+            } else {
+                shown().fetch_xor(true, Ordering::Relaxed);
+            }
         }
-        if !shown().load(Ordering::Relaxed) {
+        if pressed(VK_F8) {
+            let open = !console_shown().load(Ordering::Relaxed);
+            console_shown().store(open, Ordering::Relaxed);
+            if open {
+                shown().store(false, Ordering::Relaxed);
+            }
+        }
+        let console = console_shown().load(Ordering::Relaxed);
+        if !shown().load(Ordering::Relaxed) && !console {
             self.frames = 0;
             return;
         }
@@ -364,7 +475,8 @@ impl Panel {
         let c = counters.since(self.before, frames);
         self.before = counters;
         let cost = self.cost.as_secs_f64() * 1e6 / frames;
-        self.lines = text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, cost, host);
+        let frame_ms = elapsed.as_secs_f64() * 1e3 / frames;
+        self.lines = if console { console_text(&c, frame_ms, host) } else { text(&c, frame_ms, self.worst, cost, host) };
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();
@@ -380,7 +492,7 @@ impl Panel {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() || self.failed {
+        if (!shown().load(Ordering::Relaxed) && !console_shown().load(Ordering::Relaxed)) || self.lines.is_empty() || self.failed {
             return;
         }
         let began = Instant::now();
@@ -491,6 +603,14 @@ mod tests {
         assert_eq!(generated(27.5, 1), "FRAME GEN OFF");
         assert_eq!(generated(27.5, 6), "FRAME GEN 6X  SHOWN 165.0 FPS");
         assert!(generated(999.9, 6).len() <= COLUMNS as usize);
+    }
+
+    #[test]
+    fn developer_console_lines_fit_the_overlay_font() {
+        let line = console_line("WARN target: pipeline refused — device lost");
+        assert!(line.len() <= COLUMNS as usize);
+        assert!(line.is_ascii());
+        assert!(!line.contains('—'));
     }
 
     #[test]

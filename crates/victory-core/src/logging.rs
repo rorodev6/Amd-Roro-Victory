@@ -10,8 +10,54 @@
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
+use tracing::{Event, Subscriber, field::{Field, Visit}};
+
+const RECENT_LIMIT: usize = 96;
+const RECENT_LINE_CHARS: usize = 220;
+
+/// A bounded, in-memory tail for the in-game F8 diagnostics panel.
+/// Only warnings and errors are retained; it never reads or writes game data.
+static RECENT: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<String>>> =
+    std::sync::OnceLock::new();
+
+pub fn recent_warnings(limit: usize) -> Vec<String> {
+    let recent = RECENT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    recent.iter().rev().take(limit).rev().cloned().collect()
+}
+
+struct RecentLayer;
+
+#[derive(Default)]
+struct EventFields(String);
+
+impl Visit for EventFields {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write;
+        let _ = write!(self.0, " {}={value:?}", field.name());
+    }
+}
+
+impl<S: Subscriber> Layer<S> for RecentLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let metadata = event.metadata();
+        if !matches!(*metadata.level(), tracing::Level::WARN | tracing::Level::ERROR) {
+            return;
+        }
+        let mut fields = EventFields::default();
+        event.record(&mut fields);
+        let line: String = format!("{} {}{}", metadata.level(), metadata.target(), fields.0)
+            .chars()
+            .take(RECENT_LINE_CHARS)
+            .collect();
+        let mut recent = RECENT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        if recent.len() == RECENT_LIMIT {
+            recent.pop_front();
+        }
+        recent.push_back(line);
+    }
+}
 
 /// The most verbose level this build can log.
 const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
@@ -62,5 +108,6 @@ pub fn init(default_level: &str) {
                 .with_writer(std::io::stderr),
         )
         .with(file)
+        .with(RecentLayer)
         .try_init();
 }

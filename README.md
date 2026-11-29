@@ -119,6 +119,13 @@ New play profiles default to a **12 ms base texture budget** and **motion blur o
   it): DLSS, frame generation, frame rate cap and more.
 - **F1** shows the stats panel (frame rate, frame generation, draws, GPU and
   memory numbers).
+- **F8** shows a read-only developer panel with recent warnings/errors, GPU
+  timings, memory use, and a private-memory trend after 55 seconds. A rising
+  trend is a clue to investigate, not by itself proof of a memory leak. F8
+  closes the panel; F1 returns to the frame stats.
+- Shader and pipeline preloads print a four-second heartbeat with completed
+  counts and elapsed time. A quiet counter means one item may be taking a long
+  time; the heartbeat makes that wait visible without calling it a hang.
 
 **Building it yourself instead**
 
