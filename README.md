@@ -9,6 +9,12 @@ A Windows fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVI
 
 Build with `cargo build --locked --profile fast -p victory --features mimalloc`. Set `VICTORY_GAME_EXE` to your local executable, then run `Play-Roro.cmd` for Series S with low memory settings. This repository contains source code and does not ship game files.
 
+### Motion and performance
+
+F3 exposes motion blur, texture upload and helper budgets, texture pooling, early uploads, texture mip streaming, the copy queue, merged buffer copies, GPU clocks and helper priority. Leave **Texture levels on demand** off if you see objects flicker. Try one performance setting at a time in the same scene.
+
+**Motion blur** applies at the next start once the game has created its graphics settings file. Turning it off removes intentional motion blur. Temporal upscaling can still leave trails.
+
 ## Upstream documentation
 
 # VIctory on NVIDIA

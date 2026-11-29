@@ -255,6 +255,9 @@ pub fn run(
     {
         println!("saves          {line}");
     }
+    if let Err(error) = apply_motion_blur(&storage) {
+        eprintln!("Could not update motion blur: {error}");
+    }
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
     victory_hle::console::set(match console {
         Console::SeriesX => victory_hle::console::Console::SeriesX,
@@ -766,4 +769,27 @@ mod cpu_check_tests {
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
+}
+
+/// Updates the existing graphics setting before the title reads its settings.
+fn apply_motion_blur(storage: &Path) -> std::io::Result<()> {
+    let value = match std::env::var("VICTORY_MOTION_BLUR").as_deref() {
+        Ok("0") => "false",
+        Ok("1") => "true",
+        _ => return Ok(()),
+    };
+    let path = storage.join("settings/settings.xml");
+    let xml = match std::fs::read_to_string(&path) {
+        Ok(xml) => xml,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for old in ["true", "false"] {
+        let tag = format!("<motionBlur value=\"{old}\"");
+        if old != value && xml.contains(&tag) {
+            let updated = xml.replacen(&tag, &format!("<motionBlur value=\"{value}\""), 1);
+            return std::fs::write(path, updated);
+        }
+    }
+    Ok(())
 }

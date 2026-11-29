@@ -119,6 +119,7 @@ struct Item {
 }
 
 const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
+const ON_OFF: &[(&str, &str)] = &[("1", "ON"), ("0", "OFF")];
 const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
 const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
 
@@ -159,6 +160,16 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_SHOW_AFTER", label: "WAIT FOR NEW TEXTURES", values: &[("1", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_SHOW_NEW_LATER", label: "KEEP PREVIOUS TEXTURE", values: &[("1", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_VRAM_BUDGET_RAM_PERCENT", label: "VRAM CEILING (% OF RAM)", values: &[("30", "30%"), ("25", "25%"), ("35", "35%"), ("", "AUTO")], live: false },
+    Item { var: "VICTORY_MOTION_BLUR", label: "MOTION BLUR", values: &[("0", "OFF"), ("1", "ON"), ("", "GAME SETTING")], live: false },
+    Item { var: "VICTORY_TEXTURE_STAGE_MS", label: "TEXTURE BUDGET (MS)", values: &[("16", "16"), ("8", "8"), ("12", "12"), ("24", "24")], live: false },
+    Item { var: "VICTORY_TEXSPK_PASS_MS", label: "TEXTURE HELPERS (MS)", values: &[("8", "8"), ("4", "4"), ("12", "12"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_UPLOAD_AHEAD", label: "UPLOAD TEXTURES EARLY", values: ON_OFF, live: false },
+    Item { var: "VICTORY_TEXTURE_POOL", label: "REUSE TEXTURE MEMORY", values: ON_OFF, live: false },
+    Item { var: "VICTORY_LEVELS_ON_DEMAND", label: "TEXTURE LEVELS ON DEMAND", values: &[("0", "OFF"), ("1", "ON (RISKY)")], live: false },
+    Item { var: "VICTORY_RELAY_COPY", label: "GPU COPY QUEUE", values: ON_OFF, live: false },
+    Item { var: "VICTORY_JOIN_COPIES", label: "MERGE BUFFER COPIES", values: ON_OFF, live: false },
+    Item { var: "VICTORY_CARD_AWAKE", label: "KEEP GPU CLOCKS UP", values: ON_OFF, live: false },
+    Item { var: "VICTORY_HELPER_PRIORITY", label: "BOOST RENDER HELPERS", values: ON_OFF, live: false },
     Item { var: "VICTORY_CARD_STEPS", label: "CARD STEPS", values: STAGES, live: false },
     Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: STAGES, live: false },
     Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
