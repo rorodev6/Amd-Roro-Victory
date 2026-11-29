@@ -161,7 +161,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_SHOW_NEW_LATER", label: "KEEP PREVIOUS TEXTURE", values: &[("1", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_VRAM_BUDGET_RAM_PERCENT", label: "VRAM CEILING (% OF RAM)", values: &[("30", "30%"), ("25", "25%"), ("35", "35%"), ("", "AUTO")], live: false },
     Item { var: "VICTORY_MOTION_BLUR", label: "MOTION BLUR", values: &[("0", "OFF"), ("1", "ON"), ("", "GAME SETTING")], live: false },
-    Item { var: "VICTORY_TEXTURE_STAGE_MS", label: "TEXTURE BUDGET (MS)", values: &[("16", "16"), ("8", "8"), ("12", "12"), ("24", "24")], live: false },
+    Item { var: "VICTORY_TEXTURE_STAGE_MS", label: "TEXTURE BUDGET (MS)", values: &[("12", "12"), ("8", "8"), ("16", "16"), ("24", "24")], live: false },
     Item { var: "VICTORY_TEXSPK_PASS_MS", label: "TEXTURE HELPERS (MS)", values: &[("8", "8"), ("4", "4"), ("12", "12"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_UPLOAD_AHEAD", label: "UPLOAD TEXTURES EARLY", values: ON_OFF, live: false },
     Item { var: "VICTORY_TEXTURE_POOL", label: "REUSE TEXTURE MEMORY", values: ON_OFF, live: false },
