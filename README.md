@@ -3,7 +3,8 @@
 A Windows fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA).
 
 - **F3** opens the settings overlay. Arrows navigate and change values. Esc closes it.
-- **F1** toggles the performance overlay.
+- **F1** toggles a stats strip and a graph of the last 60 frame time samples. The strip shows rendered FPS, average frame time, estimated GPU time, local VRAM and process commit.
+- **F8** opens the in-game console. Use `filter <text>`, `level all|warn|error`, Page Up and Page Down to browse the log, and End to return to live output.
 - Borderless mode centers the 16:9 game picture on the monitor that owns the window, preserving its proportions on 16:10 and ultrawide displays. The F3 render resolution setting controls a separate part of the pipeline.
 - To try a short preparation pass before the game starts, pass `--warm-startup` to `victory play` or `Play-Roro.cmd`. It uses the existing cache and warms up to 128 pipelines recorded during past startup sequences, with two workers. Full shader preparation is available through F3 or `--preload`. Progress appears in the developer console and session log.
 - The keyboard stand-in pad follows the active Windows keyboard layout: WASD on QWERTY, ZQSD on AZERTY. Space maps to Xbox X (jump); either Shift maps to Xbox A (sprint). Mouse capture is enabled by default and can be turned off from F3. If layout detection does not match a remapped keyboard, set `VICTORY_KEYBOARD_LAYOUT=azerty` or `qwerty` before launching; `auto` (the default) follows the game's active Windows layout.

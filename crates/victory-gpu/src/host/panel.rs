@@ -1,12 +1,8 @@
 //! The run's numbers on the picture, in every build (`VICTORY_PANEL=1`; off
 //! by default; F1 or the settings menu shows and hides it while our window
-//! has the focus; the time spent recording is counted in diagnostics builds
-//! only): white
-//! text on a black box in the upper left corner of what is shown, so that a
-//! screenshot carries them, with what it costs itself on the submitting
-//! thread. Made again twice a second from the counters of
-//! the frame-rate line, memory and textures; a frame itself only copies the
-//! box out of a buffer in the card's memory. Copied onto the swap chain's
+//! has the focus). F1 shows a metrics strip and frame time history, and F8
+//! opens the command console. The pictures are cached between samples and
+//! copied onto the swap chain's
 //! buffer, behind the title's picture: saved frames and the frame recorder
 //! see the title's own.
 
@@ -18,12 +14,15 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_NEXT, VK_PRIOR, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
+
+#[path = "panel_ui.rs"]
+mod ui;
 
 /// How often the numbers change.
 const EVERY: Duration = Duration::from_millis(500);
@@ -32,10 +31,15 @@ const EVERY: Duration = Duration::from_millis(500);
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
-const COLUMNS: u32 = 40;
-const LINES: u32 = 10;
-const CONSOLE_COLUMNS: u32 = 146;
+const COLUMNS: u32 = 72;
+const LINES: u32 = 3;
+const CONSOLE_COLUMNS: u32 = 230;
 const CONSOLE_LINES: u32 = 20;
+const GRAPH: Shape = Shape {
+    columns: 36,
+    lines: 13,
+};
+const GRAPH_SAMPLES: usize = 60;
 const COMMAND_MAX: usize = 96;
 const RIM: u32 = 3;
 
@@ -111,6 +115,9 @@ struct ConsoleState {
     history_at: Option<usize>,
     output: std::collections::VecDeque<String>,
     status: Vec<String>,
+    level: &'static str,
+    filter: String,
+    offset: usize,
 }
 
 impl Default for ConsoleState {
@@ -123,6 +130,9 @@ impl Default for ConsoleState {
             history_at: None,
             output,
             status: Vec::new(),
+            level: "ALL",
+            filter: String::new(),
+            offset: 0,
         }
     }
 }
@@ -156,10 +166,29 @@ fn run_console_command(state: &mut ConsoleState, command: &str) {
     }
     state.history_at = None;
     console_push(state, format!("> {command}"));
-    match command.to_ascii_lowercase().as_str() {
+    let (verb, argument) = command.split_once(' ').unwrap_or((command, ""));
+    let argument = argument.trim();
+    match verb.to_ascii_lowercase().as_str() {
         "help" | "?" => {
             console_push(state, "HELP  STATUS  FPS  MEMORY  WARNINGS  CLEAR");
-            console_push(state, "Commands inspect this Victory run only.");
+            console_push(state, "FILTER <TEXT>  LEVEL ALL/WARN/ERROR");
+            console_push(state, "PAGE UP/DOWN SCROLL THE LOG. END FOLLOWS LIVE.");
+        }
+        "filter" => {
+            state.filter = argument.to_ascii_uppercase();
+            state.offset = 0;
+        }
+        "level" => {
+            match argument.to_ascii_uppercase().as_str() {
+                "ALL" => state.level = "ALL",
+                "WARN" => state.level = "WARN",
+                "ERROR" => state.level = "ERROR",
+                _ => {
+                    console_push(state, "USE LEVEL ALL, LEVEL WARN OR LEVEL ERROR.");
+                    return;
+                }
+            }
+            state.offset = 0;
         }
         "status" => {
             for line in state.status.clone() {
@@ -251,6 +280,9 @@ pub(super) fn dev_console_key(key: u16) {
                 }
             }
         }
+        VK_PRIOR => state.offset = (state.offset + 8).min(96),
+        VK_NEXT => state.offset = state.offset.saturating_sub(8),
+        VK_END => state.offset = 0,
         _ => {}
     }
 }
@@ -260,9 +292,6 @@ pub(super) fn dev_console_key(key: u16) {
 pub(super) fn dev_console_toggle() {
     let open = !console_shown().load(Ordering::Relaxed);
     console_shown().store(open, Ordering::Relaxed);
-    if open {
-        shown().store(false, Ordering::Relaxed);
-    }
 }
 
 /// A box's characters in a line, and lines.
@@ -277,10 +306,6 @@ const PANEL: Shape = Shape {
     columns: COLUMNS,
     lines: LINES,
 };
-const DEV_CONSOLE: Shape = Shape {
-    columns: CONSOLE_COLUMNS,
-    lines: CONSOLE_LINES,
-};
 
 /// The box's size in pixels, a dot being `scale` of them each way.
 const fn size(shape: Shape, scale: u32) -> (u32, u32) {
@@ -293,7 +318,7 @@ const fn size(shape: Shape, scale: u32) -> (u32, u32) {
 /// Pixels to a dot for a picture that high: a 720-line screenshot of it
 /// shows one and a third.
 fn scale(height: u32) -> u32 {
-    (height / 540).max(1)
+    (height.saturating_add(270) / 540).max(1)
 }
 
 /// Whether a dot of the picture of `lines` is white.
@@ -340,55 +365,14 @@ fn painted(
     out
 }
 
-fn console_palette(format: DXGI_FORMAT) -> Option<[&'static [u8]; 6]> {
+fn overlay_format(format: DXGI_FORMAT) -> Option<ui::Format> {
     Some(match format {
-        DXGI_FORMAT_R8G8B8A8_UNORM => [
-            &[0x10, 0x12, 0x18, 0xFF], &[0xE8, 0xEC, 0xF2, 0xFF],
-            &[0x72, 0xC8, 0xFF, 0xFF], &[0x82, 0xE0, 0xA8, 0xFF],
-            &[0xFF, 0xC4, 0x72, 0xFF], &[0xFF, 0x82, 0x82, 0xFF],
-        ],
-        DXGI_FORMAT_B8G8R8A8_UNORM => [
-            &[0x18, 0x12, 0x10, 0xFF], &[0xF2, 0xEC, 0xE8, 0xFF],
-            &[0xFF, 0xC8, 0x72, 0xFF], &[0xA8, 0xE0, 0x82, 0xFF],
-            &[0x72, 0xC4, 0xFF, 0xFF], &[0x82, 0x82, 0xFF, 0xFF],
-        ],
+        DXGI_FORMAT_R8G8B8A8_UNORM => ui::Format::Rgba,
+        DXGI_FORMAT_B8G8R8A8_UNORM => ui::Format::Bgra,
+        DXGI_FORMAT_R10G10B10A2_UNORM => ui::Format::Rgb10,
+        DXGI_FORMAT_R16G16B16A16_FLOAT => ui::Format::ScRgb,
         _ => return None,
     })
-}
-
-fn console_ink(line: &str, index: usize) -> usize {
-    if line.starts_with("ERROR") || line.contains("FAILED") { 5 }
-    else if line.starts_with("WARN") { 4 }
-    else if line.starts_with("YET ANOTHER") || line.starts_with("CONSOLE ")
-        || line.starts_with("RUNTIME LOG") || line.starts_with("Y:\\") || line.starts_with("---") { 2 }
-    else if (3..=5).contains(&index) || line.starts_with("INFO") { 3 }
-    else { 1 }
-}
-
-fn painted_console(
-    lines: &[String], shape: Shape, scale: u32, format: DXGI_FORMAT,
-    fallback: [&[u8]; 2], pitch: usize,
-) -> Vec<u8> {
-    let Some(palette) = console_palette(format) else {
-        return painted(lines, shape, scale, fallback, pitch);
-    };
-    let (width, height) = size(shape, scale);
-    let bytes = palette[0].len();
-    let mut out = vec![0; pitch * height as usize];
-    for y in 0..height / scale {
-        let top = pitch * (y * scale) as usize;
-        let row = (y / CELL.1) as usize;
-        let ink = lines.get(row).map_or(1, |line| console_ink(line, row));
-        for x in 0..width / scale {
-            let colour = &palette[if lit(lines, shape, x, y) { ink } else { 0 }];
-            for i in 0..scale {
-                let at = top + (x * scale + i) as usize * bytes;
-                out[at..at + bytes].copy_from_slice(colour);
-            }
-        }
-        for i in 1..scale as usize { out.copy_within(top..top + pitch, top + i * pitch); }
-    }
-    out
 }
 
 /// The counters read for it. They grow, and go back to 0 with the frame-rate
@@ -456,51 +440,25 @@ fn generated(fps: f64, per: u32) -> String {
     }
 }
 
-/// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
-/// longest frame's, `cost` what this takes of a frame, in microseconds.
-fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec<String> {
-    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (working, private) = process_memory();
-    let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
-    let idle = (c[1] / 1e3).min(ms);
-    let fps = 1e3 / ms.max(0.001);
-    vec![
-        format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
-        generated(fps, crate::streamline::shown_per_frame()),
-        format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
-        format!(
-            "SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}",
-            c[0] / 1e3,
-            c[3] / 1e3
+fn strip_values(c: &[f64; COUNTERS], ms: f64, host: &Host) -> [(String, String); 5] {
+    let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let (_, private) = process_memory();
+    let vram = host.video_memory().map_or_else(
+        || "UNAVAILABLE".to_owned(),
+        |[budget, used, _, _]| format!("{:.1}/{:.1} GB", gib(used), gib(budget)),
+    );
+    [
+        (
+            "RENDERED FPS".to_owned(),
+            format!("{:.1}", 1e3 / ms.max(0.001)),
         ),
-        format!(
-            "GPU BUSY {:.1}  IDLE BEHIND US {:.1}",
-            ms - idle,
-            c[2] / 1e3
+        ("AVG FRAME".to_owned(), format!("{ms:.1} MS")),
+        (
+            "GPU EST.".to_owned(),
+            format!("{:.1} MS", (ms - c[1] / 1e3).max(0.0)),
         ),
-        if cfg!(feature = "diagnostics") {
-            format!(
-                "RECORDING {:.0} MS  COPY BACK {:.1}",
-                c[9] / 1e6,
-                c[5] / 1e3
-            )
-        } else {
-            format!("COPY BACK {:.1} MS", c[5] / 1e3)
-        },
-        format!(
-            "MB UP {:.0}  TEXTURES {:.0}  BACK {:.0}",
-            c[7] / 1e6,
-            c[4] / 1e6,
-            c[6] / 1e6
-        ),
-        format!("RAM {:.1} GB  IN MEMORY {:.1}", gb(private), gb(working)),
-        format!(
-            "VRAM {:.1}/{:.1} GB  SHARED {:.1}",
-            gb(used),
-            gb(budget),
-            gb(shared)
-        ),
-        format!("THIS PANEL {:.0} US A FRAME", cost),
+        ("LOCAL VRAM".to_owned(), vram),
+        ("COMMIT".to_owned(), format!("{:.1} GB", gib(private))),
     ]
 }
 
@@ -538,7 +496,22 @@ fn console_line(line: &str) -> String {
     line.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric()
-                || matches!(c, ' ' | '.' | ':' | '/' | '-' | '_' | '>' | '?' | '=')
+                || matches!(
+                    c,
+                    ' ' | '.'
+                        | ':'
+                        | '/'
+                        | '\\'
+                        | '-'
+                        | '_'
+                        | '>'
+                        | '?'
+                        | '='
+                        | '['
+                        | ']'
+                        | '+'
+                        | '%'
+                )
             {
                 c.to_ascii_uppercase()
             } else {
@@ -585,51 +558,60 @@ fn console_text(c: &[f64; COUNTERS], ms: f64, host: &Host) -> Vec<String> {
         console_line(&gpu),
         console_line(&commit),
     ];
-    let (input, output) = {
-        let mut state = console_state().lock().unwrap_or_else(|e| e.into_inner());
-        state.status.clone_from(&status);
-        (
-            state.input.clone(),
-            state.output.iter().cloned().collect::<Vec<_>>(),
-        )
-    };
-    let events = victory_core::logging::recent_warnings(5);
+    let events = victory_core::logging::recent_warnings(96);
+    let mut state = console_state().lock().unwrap_or_else(|e| e.into_inner());
+    state.status.clone_from(&status);
+    let filtered: Vec<_> = events
+        .iter()
+        .filter(|event| state.level == "ALL" || event.starts_with(state.level))
+        .filter(|event| {
+            state.filter.is_empty() || event.to_ascii_uppercase().contains(&state.filter)
+        })
+        .collect();
+    state.offset = state.offset.min(filtered.len().saturating_sub(10));
+    let end = filtered.len() - state.offset;
+    let visible = &filtered[end.saturating_sub(10)..end];
     let mut lines = vec![
-        "YET ANOTHER VI   /   DEVELOPER CONSOLE                                           F8 CLOSE".to_owned(),
-        "CONSOLE     GAME     PERFORMANCE     NETWORK     UI SCALE".to_owned(),
-        "--------------------------------------------------------------------------------------------------------------------------------------------------".to_owned(),
-        format!("FPS {fps:.1}     FRAME {ms:.1} MS     LONGEST {:.1} MS     DRAWS {:.0}     DROPPED {:.0}", ms, c[10], c[8]),
-        format!("GPU BUSY {:.1} MS     COPY {:.1} MS     VRAM {:.1}/{:.1} GB     SHARED {:.1} GB", (ms - c[1] / 1e3).max(0.0), c[5] / 1e3, gb(used), gb(budget), gb(shared)),
-        format!("COMMIT {:.1} GB     RESIDENT {:.1} GB     {}", gb(private), gb(working), status[2].trim()),
-        "--------------------------------------------------------------------------------------------------------------------------------------------------".to_owned(),
-        "RUNTIME LOG   /   RECENT WARNINGS AND ERRORS".to_owned(),
-    ];
-    if events.is_empty() {
-        lines.push("INFO   NO WARNINGS OR ERRORS RECORDED".to_owned());
-    } else {
-        lines.extend(events.iter().map(|event| {
-            let event = console_line(event);
-            if event.contains("ERROR") || event.contains("FAILED") {
-                format!("ERROR  {event}")
+        "YET ANOTHER VI   /   RUNTIME CONSOLE".to_owned(),
+        format!(
+            "LEVEL {}   FILTER {}   {}",
+            state.level,
+            if state.filter.is_empty() {
+                "NONE"
             } else {
-                format!("WARN   {event}")
-            }
+                &state.filter
+            },
+            if state.offset == 0 { "LIVE" } else { "HISTORY" }
+        ),
+        format!(
+            "{frame}   /   {}",
+            generated(fps, crate::streamline::shown_per_frame())
+        ),
+        "EVENT LOG   /   WARNINGS AND ERRORS".to_owned(),
+    ];
+    if visible.is_empty() {
+        lines.push("INFO | NO EVENTS MATCH".to_owned());
+    } else {
+        lines.extend(visible.iter().filter_map(|event| {
+            let (level, message) = event.split_once(' ')?;
+            Some(format!("{level} | {}", console_line(message)))
         }));
     }
-    lines.push("COMMAND HISTORY".to_owned());
+    lines.resize(14, String::new());
+    lines.push("COMMAND OUTPUT".to_owned());
+    let tail = state.output.len().saturating_sub(3);
     lines.extend(
-        output
+        state
+            .output
             .iter()
-            .rev()
-        .take(3)
-            .rev()
+            .skip(tail)
             .map(|line| console_line(line)),
     );
-    lines.push("--------------------------------------------------------------------------------------------------------------------------------------------------".to_owned());
-    lines.push(format!("Y:> {input}_"));
-    lines.push("ENTER RUN     UP/DOWN HISTORY     ESC CLOSE     HELP: STATUS, FPS, MEMORY, WARNINGS, CLEAR, VERSION".to_owned());
-    lines.resize(CONSOLE_LINES as usize, String::new());
-    lines.truncate(CONSOLE_LINES as usize);
+    lines.resize(18, String::new());
+    lines.push(format!("> {}_", console_line(&state.input)));
+    lines.push(
+        "ENTER RUN   UP/DOWN COMMAND HISTORY   PGUP/PGDN LOG   END LIVE   ESC CLOSE".to_owned(),
+    );
     lines
 }
 
@@ -702,14 +684,13 @@ impl Buffers {
     }
 
     fn write(&mut self, lines: &[String]) {
-        let Some(colours) = colours(self.format) else {
-            return;
-        };
-        let picture = if self.shape == DEV_CONSOLE {
-            painted_console(lines, self.shape, self.scale, self.format, colours, self.pitch as usize)
-        } else {
-            painted(lines, self.shape, self.scale, colours, self.pitch as usize)
-        };
+        if let Some(colours) = colours(self.format) {
+            let picture = painted(lines, self.shape, self.scale, colours, self.pitch as usize);
+            self.write_picture(&picture);
+        }
+    }
+
+    fn write_picture(&mut self, picture: &[u8]) {
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe {
@@ -726,7 +707,7 @@ impl Buffers {
     /// state to be copied into), its upper left corner at `at`.
     fn copy(
         &mut self,
-        list: &ID3D12GraphicsCommandList,
+        host_list: &HostList,
         back: &ID3D12Resource,
         at: (u32, u32),
         (width, height): (u32, u32),
@@ -735,9 +716,12 @@ impl Buffers {
         if at.0 >= width || at.1 >= height {
             return;
         }
+        host_list.keep(&self.card);
+        let list = &host_list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
             if std::mem::take(&mut self.fresh) {
+                host_list.keep(&self.uploads[self.turn].0);
                 list.CopyResource(&self.card, &self.uploads[self.turn].0);
                 list.ResourceBarrier(&[transition(
                     &self.card,
@@ -781,19 +765,71 @@ impl Buffers {
     }
 }
 
+#[derive(Default)]
+struct Surface {
+    buffers: Option<Buffers>,
+    dirty: bool,
+    failed_at: Option<(Shape, DXGI_FORMAT, u32)>,
+}
+
+impl Surface {
+    fn draw(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        back: &ID3D12Resource,
+        frame: (u32, u32),
+        format: DXGI_FORMAT,
+        shape: Shape,
+        at: (u32, u32),
+        paint: impl FnOnce(ui::Canvas) -> Vec<u8>,
+    ) {
+        let scale = scale(frame.1);
+        if self.failed_at == Some((shape, format, scale)) {
+            return;
+        }
+        if self
+            .buffers
+            .as_ref()
+            .is_none_or(|b| (b.shape, b.format, b.scale) != (shape, format, scale))
+        {
+            self.buffers = Buffers::new(host, shape, format, scale);
+            self.failed_at = self.buffers.is_none().then_some((shape, format, scale));
+            self.dirty = true;
+        }
+        let Some(buffers) = &mut self.buffers else {
+            return;
+        };
+        if std::mem::take(&mut self.dirty) {
+            let Some(pixel_format) = overlay_format(format) else {
+                return;
+            };
+            let (w, h) = size(shape, 1);
+            let picture = paint(ui::Canvas::new(
+                w,
+                h,
+                scale,
+                buffers.pitch as usize,
+                pixel_format,
+            ));
+            buffers.write_picture(&picture);
+        }
+        buffers.copy(list, back, at, frame);
+    }
+}
+
 /// The panel of a presenter.
 pub(super) struct Panel {
     since: Instant,
     frames: u32,
     last: Instant,
-    worst: f64,
-    /// What this took since the last text.
-    cost: Duration,
     before: Counters,
-    lines: Vec<String>,
-    changed: bool,
-    buffers: Option<Buffers>,
-    failed: bool,
+    values: Vec<(String, String)>,
+    samples: std::collections::VecDeque<f64>,
+    console_lines: Vec<String>,
+    strip: Surface,
+    graph: Surface,
+    console: Surface,
 }
 
 impl Panel {
@@ -803,22 +839,20 @@ impl Panel {
             since: now,
             frames: 0,
             last: now,
-            worst: 0.0,
-            cost: Duration::ZERO,
             before: Counters::default(),
-            lines: Vec::new(),
-            changed: false,
-            buffers: None,
-            failed: false,
+            values: Vec::new(),
+            samples: std::collections::VecDeque::with_capacity(GRAPH_SAMPLES),
+            console_lines: Vec::new(),
+            strip: Surface::default(),
+            graph: Surface::default(),
+            console: Surface::default(),
         }
     }
 
-    /// A frame was presented; `line`: the counters go back to 0 right behind
-    /// this call. (Not shown it asks for the key's state and no more.)
+    /// A frame was presented; the frame-rate line can reset the counters after this call.
     pub(super) fn frame(&mut self, line: bool) {
         if pressed(VK_F1) {
-            let was_console = console_shown().swap(false, Ordering::Relaxed);
-            if was_console {
+            if console_shown().swap(false, Ordering::Relaxed) {
                 shown().store(true, Ordering::Relaxed);
             } else {
                 shown().fetch_xor(true, Ordering::Relaxed);
@@ -831,13 +865,11 @@ impl Panel {
         }
         let now = Instant::now();
         if self.frames == 0 && now - self.last > 2 * EVERY {
-            // (Shown from here on.)
-            (self.since, self.last, self.worst, self.before) = (now, now, 0.0, Counters::now());
-            self.frames = 0;
+            (self.since, self.before) = (now, Counters::now());
+            self.samples.clear();
         }
-        self.frames += 1;
-        self.worst = self.worst.max((now - self.last).as_secs_f64() * 1e3);
         self.last = now;
+        self.frames += 1;
         let elapsed = now - self.since;
         if elapsed < EVERY && !(line && elapsed * 2 >= EVERY) {
             return;
@@ -847,20 +879,22 @@ impl Panel {
         let counters = Counters::now();
         let c = counters.since(self.before, frames);
         self.before = counters;
-        let cost = self.cost.as_secs_f64() * 1e6 / frames;
         let frame_ms = elapsed.as_secs_f64() * 1e3 / frames;
-        self.lines = if console {
-            console_text(&c, frame_ms, host)
+        if self.samples.len() == GRAPH_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(frame_ms);
+        if console {
+            self.console_lines = console_text(&c, frame_ms, host);
+            self.console.dirty = true;
         } else {
-            text(&c, frame_ms, self.worst, cost, host)
-        };
-        self.changed = true;
-        (self.since, self.frames, self.worst) = (now, 0, 0.0);
-        self.cost = now.elapsed();
+            self.values = strip_values(&c, frame_ms, host).into();
+            self.strip.dirty = true;
+            self.graph.dirty = true;
+        }
+        (self.since, self.frames) = (now, 0);
     }
 
-    /// Records the copy of the box onto `back`, a buffer of the swap chain of
-    /// that size and format in the state to be copied into.
     pub(super) fn draw(
         &mut self,
         host: &Host,
@@ -869,41 +903,60 @@ impl Panel {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        if (!shown().load(Ordering::Relaxed) && !console_shown().load(Ordering::Relaxed))
-            || self.lines.is_empty()
-            || self.failed
-        {
+        let overlay_open = console_shown().load(Ordering::Relaxed);
+        if (!shown().load(Ordering::Relaxed) && !overlay_open) || overlay_format(format).is_none() {
             return;
         }
-        let began = Instant::now();
-        // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = scale(height);
-        let shape = if console_shown().load(Ordering::Relaxed) {
-            DEV_CONSOLE
-        } else {
-            PANEL
-        };
-        if self
-            .buffers
-            .as_ref()
-            .is_none_or(|b| (b.shape, b.format, b.scale) != (shape, format, scale))
-        {
-            // (What the card may still read stays: a picture's size changes once or twice in a run.)
-            std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, shape, format, scale);
-            self.failed = self.buffers.is_none();
-            self.changed = true;
-        }
-        let Some(buffers) = &mut self.buffers else {
+        let dot = scale(height);
+        let margin = dot * 8;
+        let fitted_columns = (width / dot).saturating_sub(2 * (8 + RIM)) / CELL.0;
+        let frame = (width, height);
+        if overlay_open {
+            if !self.console_lines.is_empty() && fitted_columns >= 24 {
+                let shape = Shape {
+                    columns: fitted_columns.min(CONSOLE_COLUMNS),
+                    lines: CONSOLE_LINES,
+                };
+                self.console.draw(
+                    host,
+                    list,
+                    back,
+                    frame,
+                    format,
+                    shape,
+                    (margin, margin),
+                    |canvas| canvas.console(&self.console_lines),
+                );
+            }
             return;
-        };
-        if std::mem::take(&mut self.changed) {
-            buffers.write(&self.lines);
         }
-        buffers.copy(&list.list, back, (0, 0), (width, height));
-        self.cost += began.elapsed();
+        if self.values.is_empty() || fitted_columns < 40 {
+            return;
+        }
+        let shape = Shape {
+            columns: PANEL.columns.min(fitted_columns),
+            ..PANEL
+        };
+        self.strip.draw(
+            host,
+            list,
+            back,
+            frame,
+            format,
+            shape,
+            (margin, margin),
+            |canvas| canvas.strip(&self.values),
+        );
+        let (w, h) = size(GRAPH, dot);
+        if w + 2 * margin <= width && h + 2 * margin <= height {
+            let at = (width - w - margin, height - h - margin);
+            self.graph
+                .draw(host, list, back, frame, format, GRAPH, at, |canvas| {
+                    canvas.graph(&self.samples)
+                });
+        }
     }
 }
 
@@ -970,8 +1023,7 @@ impl Notice {
         }
         let since = *self.since.get_or_insert_with(Instant::now);
         if since.elapsed() > NOTICE_FOR {
-            // (Its buffers stay: the card may still read them.)
-            std::mem::forget(self.buffers.take());
+            self.buffers = None;
             self.done = true;
             return;
         }
@@ -983,7 +1035,6 @@ impl Notice {
             .as_ref()
             .is_none_or(|b| (b.format, b.scale) != (format, scale))
         {
-            std::mem::forget(self.buffers.take());
             self.buffers = Buffers::new(host, self.shape, format, scale);
             self.written = false;
             if self.buffers.is_none() {
@@ -999,7 +1050,7 @@ impl Notice {
         }
         let (w, _) = size(self.shape, scale);
         let at = (width.saturating_sub(w) / 2, 24 * scale);
-        buffers.copy(&list.list, back, at, (width, height));
+        buffers.copy(list, back, at, (width, height));
     }
 }
 

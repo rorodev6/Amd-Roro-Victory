@@ -407,9 +407,7 @@ extern "system" fn window_proc(
         }
         if message == wm::WM_KEYDOWN {
             victory_gpu::dev_console_key(wparam as u16);
-            if wparam as u16 == 0x1B {
-                return 0;
-            }
+            return 0;
         }
     }
     if message == wm::WM_SETFOCUS {
