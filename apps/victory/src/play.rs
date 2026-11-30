@@ -933,7 +933,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // Where the menu saves, and how it starts the title again: with this start's options.
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
     s.insert("VICTORY_MENU_PLAY".to_owned(), program.to_string_lossy().into_owned());
-    s.insert("VICTORY_MENU_ARGS".to_owned(), restart_args(o, &exe));
+    let _ = victory_core::PLAY_RESTART_ARGS.set(restart_args(o, &exe));
     let log = log_file(&home.join("logs"))?;
     let console = if series_s { "series-s" } else { "series-x" };
     let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -985,22 +985,16 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     Ok(Ready { exe, series_s })
 }
 
-/// A PowerShell word holding `text` as it is.
-fn quoted(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
-}
-
 /// The arguments the warm-up and the F3 menu's restarts start the title
-/// again with (`VICTORY_MENU_ARGS`, after `& '<victory.exe>'` in PowerShell):
-/// this start's own options, so those given on the command line (`--series-s`,
+/// again with: this start's own options, so those given on the command line (`--series-s`,
 /// `--dlss`, `--framegen`, `--set` ...) are kept. Values saved in the F3 menu
 /// still win over them, as at every start. A preload is not asked again.
-fn restart_args(o: &Play, exe: &Path) -> String {
-    let mut args = vec!["play".to_owned(), quoted(&exe.to_string_lossy())];
+fn restart_args(o: &Play, exe: &Path) -> Vec<String> {
+    let mut args = vec!["play".to_owned(), exe.to_string_lossy().into_owned()];
     if o.series_s {
         args.push("--series-s".to_owned());
     }
-    args.extend(["--res".to_owned(), quoted(&o.res), "--dlss".to_owned(), quoted(&o.dlss)]);
+    args.extend(["--res".to_owned(), o.res.clone(), "--dlss".to_owned(), o.dlss.clone()]);
     if let Some(x) = o.framegen {
         args.extend(["--framegen".to_owned(), x.to_string()]);
     }
@@ -1013,11 +1007,11 @@ fn restart_args(o: &Play, exe: &Path) -> String {
     if o.low_memory {
         args.push("--low-memory".to_owned());
     }
-    args.extend(["--fg-type".to_owned(), quoted(&o.fg_type), "--fps".to_owned(), o.fps.to_string()]);
+    args.extend(["--fg-type".to_owned(), o.fg_type.clone(), "--fps".to_owned(), o.fps.to_string()]);
     for more in &o.more {
-        args.extend(["--set".to_owned(), quoted(more)]);
+        args.extend(["--set".to_owned(), more.clone()]);
     }
-    args.join(" ")
+    args
 }
 
 /// After a start that went wrong in a window of its own (a double click):
@@ -1071,7 +1065,8 @@ mod tests {
         assert_eq!(s["VICTORY_BUDGET_PACK"], "0", "the menu's saved value wins");
         assert_eq!(s["VICTORY_WINDOW_KB"], "1024", "--set wins");
         let args = restart_args(&o, Path::new(r"C:\g\game_scarlett_master.exe"));
-        assert!(args.contains(" --memory-stack ") && args.contains("--set 'VICTORY_WINDOW_KB=1024'"), "{args}");
+        assert!(args.iter().any(|arg| arg == "--memory-stack"));
+        assert!(args.windows(2).any(|args| args == ["--set", "VICTORY_WINDOW_KB=1024"]));
     }
 
     /// `--low-memory` sets its switches and the memory stack's; the menu and
@@ -1092,7 +1087,8 @@ mod tests {
         assert_eq!(s["VICTORY_WINDOW_KB"], "512", "the menu's saved value wins");
         assert_eq!(s["VICTORY_VRAM_BUDGET_RAM_PERCENT"], "40", "--set wins");
         let args = restart_args(&o, Path::new(r"C:\g\game_scarlett_master.exe"));
-        assert!(args.contains(" --low-memory ") && !args.contains("--memory-stack"), "{args}");
+        assert!(args.iter().any(|arg| arg == "--low-memory"));
+        assert!(!args.iter().any(|arg| arg == "--memory-stack"));
         let only = Play { low_memory: true, ..options() };
         assert_eq!(settings(&only, &[], None).0["VICTORY_VRAM_BUDGET_RAM_PERCENT"], "30");
     }
@@ -1114,31 +1110,23 @@ mod tests {
         let args = restart_args(&o, exe);
         assert_eq!(
             args,
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
+            [
+                "play", r"C:\Games\GTA VI's\game_scarlett_master.exe", "--series-s",
+                "--res", "1440", "--dlss", "performance", "--framegen", "2",
+                "--fg-type", "dlss", "--fps", "1000", "--set",
+                "VICTORY_MFG_UNLOCKER=1", "--set", "VICTORY_X=a b",
+            ]
         );
-        // Read back as PowerShell reads it: the same options again, and no preload.
-        let mut words: Vec<String> = Vec::new();
-        let (mut word, mut open, mut chars) = (String::new(), false, args.chars().peekable());
-        while let Some(c) = chars.next() {
-            match c {
-                '\'' if open && chars.peek() == Some(&'\'') => {
-                    word.push('\'');
-                    chars.next();
-                }
-                '\'' => open = !open,
-                ' ' if !open => words.push(std::mem::take(&mut word)),
-                _ => word.push(c),
-            }
-        }
-        words.push(word);
-        assert_eq!(words[1], exe.to_string_lossy());
-        let again = Line::try_parse_from(std::iter::once("x".to_owned()).chain(words.into_iter().skip(2))).unwrap().play;
+        let again = Line::try_parse_from(&args).unwrap().play;
         assert_eq!(restart_args(&again, exe), args);
         assert!(o.preload && !again.preload);
         let plain = Line::try_parse_from(["x"]).unwrap().play;
         assert_eq!(
             restart_args(&plain, exe),
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
+            [
+                "play", r"C:\Games\GTA VI's\game_scarlett_master.exe", "--res",
+                "1440", "--dlss", "quality", "--fg-type", "auto", "--fps", "1000",
+            ]
         );
     }
 

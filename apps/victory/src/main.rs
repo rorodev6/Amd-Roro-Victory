@@ -394,6 +394,59 @@ enum Console {
 
 fn main() -> Result<()> {
     #[cfg(windows)]
+    if let Ok(parent) = std::env::var("VICTORY_RESTART_PARENT") {
+        use anyhow::Context;
+
+        let log = std::env::var_os("VICTORY_LOG_FILE");
+        let result = parent.parse().context("invalid restart parent PID").and_then(wait_for_restart);
+        let result = result.and_then(|()| run_cli());
+        if let Err(error) = &result
+            && let Some(log) = log
+            && let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(log)
+        {
+            use std::io::Write;
+            let _ = writeln!(file, "Restart failed: {error:#}");
+        }
+        return result;
+    }
+    run_cli()
+}
+
+#[cfg(windows)]
+fn wait_for_restart(parent: u32) -> Result<()> {
+    use anyhow::Context;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    anyhow::ensure!(parent != 0 && parent != std::process::id(), "invalid restart parent PID");
+    // SAFETY: Request only the right to wait on the previous process.
+    let parent_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, parent) };
+    if parent_handle.is_null() {
+        let error = std::io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            Ok(())
+        } else {
+            Err(error).context("opening previous Victory process")
+        };
+    }
+    // SAFETY: OpenProcess returned a valid handle, which is closed after one wait.
+    let state = unsafe { WaitForSingleObject(parent_handle, 30_000) };
+    let result = match state {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => Err(anyhow::anyhow!("previous Victory process did not exit within 30 seconds")),
+        _ => Err(std::io::Error::last_os_error()).context("waiting for previous Victory process"),
+    };
+    // SAFETY: the wait borrowed this handle and no other code uses it.
+    unsafe { CloseHandle(parent_handle) };
+    result
+}
+
+fn run_cli() -> Result<()> {
+    #[cfg(windows)]
     match_d3d12_core();
     // Before anything else can take the address space it needs.
     #[cfg(windows)]

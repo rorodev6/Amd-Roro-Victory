@@ -11,3 +11,6 @@ pub mod policy;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
+
+/// Native command arguments used when F3 restarts a session started by `victory play`.
+pub static PLAY_RESTART_ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();

@@ -641,22 +641,40 @@ impl Menu {
         }
     }
 
-    /// Starts the launcher again in a new console after this process exits.
+    /// Starts the launcher again after this process exits.
     /// `preload`: the launcher makes every shader first (`VICTORY_PRELOAD=1`, for that start alone).
     fn restart(&mut self, preload: bool) {
         let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
             return;
         };
-        let play = play.to_string_lossy().replace('\'', "''");
-        let args = get("VICTORY_MENU_ARGS");
-        // The preload is asked by VICTORY_PRELOAD=1, which both launchers read (victory.exe's is
-        // `--preload`, the script's `-Preload`: the script's flag given to victory.exe was refused,
-        // and the window closed before it could be read, 2026-11-27). A launcher that fails keeps
-        // its window until Enter.
         let parent = std::process::id();
-        let preload_command = if preload { "$env:VICTORY_PRELOAD='1'; " } else { "" };
-        let command = format!(
+        let started = if let Some(args) = victory_core::PLAY_RESTART_ARGS.get() {
+            use std::os::windows::process::CommandExt;
+            use std::process::{Command, Stdio};
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+            let mut launch = Command::new(play);
+            launch
+                .args(args)
+                .env("VICTORY_RESTART_PARENT", parent.to_string())
+                .env_remove("VICTORY_MENU_CONSOLE")
+                .env_remove("VICTORY_MENU_RES")
+                .env_remove("VICTORY_PRELOAD")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            if preload {
+                launch.env("VICTORY_PRELOAD", "1");
+            }
+            launch.spawn().map(|child| Some(child.id()))
+        } else {
+            // Preserve restart for the PowerShell launcher, which provides script arguments.
+            let play = play.to_string_lossy().replace('\'', "''");
+            let args = get("VICTORY_MENU_ARGS");
+            let preload_command = if preload { "$env:VICTORY_PRELOAD='1'; " } else { "" };
+            let command = format!(
             "$ErrorActionPreference='Stop'; try {{ \
                 $previous = Get-Process -Id {parent} -ErrorAction SilentlyContinue; \
                 if ($previous) {{ Wait-Process -InputObject $previous -Timeout 30 }}; \
@@ -668,10 +686,13 @@ impl Menu {
                 if ($env:VICTORY_LOG_FILE) {{ Add-Content -LiteralPath $env:VICTORY_LOG_FILE -Value $message -ErrorAction SilentlyContinue }}; \
                 Read-Host 'Press Enter to close this window'; exit 1 \
             }}"
-        );
-        match new_console(&format!("powershell.exe -NoProfile -Command \"{}\"", command.replace('"', "\\\""))) {
-            Ok(()) => {
-                tracing::info!(preload, parent, "settings menu: restarting");
+            );
+            new_console(&format!("powershell.exe -NoProfile -Command \"{}\"", command.replace('"', "\\\"")))
+                .map(|()| None)
+        };
+        match started {
+            Ok(child) => {
+                tracing::info!(preload, parent, child, "settings menu: restarting");
                 // Ended at once: std::process::exit runs the DLLs' unloading, which with
                 // Streamline loaded did not come back (a windowless leftover process).
                 // SAFETY: this process, with nothing of its own left to save.
