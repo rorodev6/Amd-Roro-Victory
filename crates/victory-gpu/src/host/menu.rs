@@ -329,7 +329,8 @@ fn keys() -> &'static Mutex<Vec<u16>> {
                 let mut process = 0;
                 // SAFETY: plain queries; room for the answer.
                 unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-                let ours = process == std::process::id();
+                let ours = process == std::process::id()
+                    && !crate::DEV_CONSOLE_OPEN.load(Ordering::Relaxed);
                 for (i, &vk) in WATCHED.iter().enumerate() {
                     // SAFETY: a plain query.
                     let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;

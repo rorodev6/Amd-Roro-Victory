@@ -143,6 +143,7 @@ const LOW_MEMORY: &[(&str, &str)] = &[("VICTORY_VRAM_BUDGET_RAM_PERCENT", "30")]
 /// `VICTORY_...` variable is cleared before the settings are put in (a
 /// restart from the menu inherits the last run's).
 const KEPT: &[&str] = &[
+    "VICTORY_HOME",
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
     "VICTORY_CACHE_DIR",
@@ -930,6 +931,27 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     std::fs::write(&log, format!("# console={console} build=release switches: {}\n{mods_line}", line.join(" ")))
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let dev_console = here.join("victory-dev-console.exe");
+        if dev_console.is_file() {
+            match std::process::Command::new(dev_console)
+                .arg("--log-file")
+                .arg(&log)
+                .arg("--parent-pid")
+                .arg(std::process::id().to_string())
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .spawn()
+            {
+                Ok(_) => println!("Developer log console opened in a separate window."),
+                Err(error) => println!("Developer log console could not open ({error}); the log file is still active."),
+            }
+        } else {
+            println!("Developer log console was not built beside victory.exe: {}", dev_console.display());
+        }
+    }
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
 
     let leftover: Vec<String> = std::env::vars_os()

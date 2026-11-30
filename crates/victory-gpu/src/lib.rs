@@ -54,6 +54,18 @@ mod host;
 /// The F3 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub static DEV_CONSOLE_OPEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+pub fn dev_console_char(character: char) {
+    host::dev_console_char(character);
+}
+#[cfg(windows)]
+pub fn dev_console_key(key: u16) {
+    host::dev_console_key(key);
+}
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]

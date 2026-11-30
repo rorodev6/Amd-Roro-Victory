@@ -1287,7 +1287,8 @@ mod host {
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
             let delta = crate::modules::lifecycle::captured_mouse_delta()?;
-            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+                || victory_gpu::DEV_CONSOLE_OPEN.load(std::sync::atomic::Ordering::Relaxed);
             let buttons = if menu_open {
                 0
             } else {
@@ -1327,7 +1328,9 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             // The F3 settings menu takes the keyboard while it is shown.
-            if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+            if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+                || victory_gpu::DEV_CONSOLE_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+            {
                 return Vec::new();
             }
             let mut down = scripted();

@@ -9,6 +9,14 @@ if not exist "%RoroVictoryExe%" (
   pause
   exit /b 2
 )
+set "RoroWindowLauncher=%~dp0target\fast\victory-window-launcher.exe"
+if not exist "%RoroWindowLauncher%" set "RoroWindowLauncher=%~dp0victory-window-launcher.exe"
+if not exist "%RoroWindowLauncher%" (
+  echo victory-window-launcher.exe was not found. Build Victory first:
+  echo cargo build --locked --profile fast -p victory --features mimalloc
+  pause
+  exit /b 2
+)
 
 if not defined VICTORY_GAME_EXE if exist "%~dp0roro-game-path.txt" set /p "VICTORY_GAME_EXE="<"%~dp0roro-game-path.txt"
 if not defined VICTORY_GAME_EXE if exist "%~dp0..\GTA6\game_scarlett_master.exe" set "VICTORY_GAME_EXE=%~dp0..\GTA6\game_scarlett_master.exe"
@@ -25,15 +33,11 @@ if not exist "!VICTORY_GAME_EXE!" goto missing_game
 for %%I in ("!VICTORY_GAME_EXE!") do if /i not "%%~nxI"=="game_scarlett_master.exe" goto missing_game
 
 setlocal DisableDelayedExpansion
+rem Keep generated images, logs, and saves in the existing C: runtime home.
+set "VICTORY_HOME=%USERPROFILE%\Documents\Codex\tools\victory-roro"
 set "VICTORY_FULLSCREEN=1"
-"%RoroVictoryExe%" play "%VICTORY_GAME_EXE%" --series-s --low-memory --dlss off --no-framegen-ready --fps 120 %*
-set "RoroExitCode=%errorlevel%"
-if not "%RoroExitCode%"=="0" (
-  echo.
-  echo Victory stopped with exit code %RoroExitCode%. See the messages above.
-  pause
-)
-exit /b %RoroExitCode%
+"%RoroWindowLauncher%" play "%VICTORY_GAME_EXE%" --series-s --low-memory --dlss off --no-framegen-ready --fps 120 %*
+exit /b %errorlevel%
 
 :missing_game
 echo.

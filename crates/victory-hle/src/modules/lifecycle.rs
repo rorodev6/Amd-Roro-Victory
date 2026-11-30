@@ -361,6 +361,23 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if victory_gpu::DEV_CONSOLE_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+        if message == wm::WM_CHAR {
+            if let Some(character) = char::from_u32(wparam as u32) {
+                victory_gpu::dev_console_char(character);
+            }
+            return 0;
+        }
+        if message == wm::WM_KEYDOWN {
+            victory_gpu::dev_console_key(wparam as u16);
+            if wparam as u16 == 0x1B {
+                return 0;
+            }
+        }
+    }
+    if message == wm::WM_KEYDOWN && wparam as u16 == 0x77 {
+        return 0;
+    }
     if message == wm::WM_SETFOCUS {
         english_input();
     }
