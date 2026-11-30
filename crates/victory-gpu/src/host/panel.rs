@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_F8, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -34,8 +34,8 @@ const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 40;
 const LINES: u32 = 10;
-const CONSOLE_COLUMNS: u32 = 84;
-const CONSOLE_LINES: u32 = 22;
+const CONSOLE_COLUMNS: u32 = 146;
+const CONSOLE_LINES: u32 = 20;
 const COMMAND_MAX: usize = 96;
 const RIM: u32 = 3;
 
@@ -65,7 +65,7 @@ fn key_presses() -> &'static Arc<std::sync::Mutex<std::collections::VecDeque<u16
         let _ = std::thread::Builder::new()
             .name("panel hotkeys".into())
             .spawn(move || {
-                const WATCHED: [u16; 2] = [VK_F1, VK_F8];
+                const WATCHED: [u16; 1] = [VK_F1];
                 let mut was_down = [false; WATCHED.len()];
                 loop {
                     std::thread::sleep(Duration::from_millis(10));
@@ -255,6 +255,16 @@ pub(super) fn dev_console_key(key: u16) {
     }
 }
 
+/// Toggle F8 from the game's own window procedure so a slow or occluded
+/// presenter cannot miss the key edge.
+pub(super) fn dev_console_toggle() {
+    let open = !console_shown().load(Ordering::Relaxed);
+    console_shown().store(open, Ordering::Relaxed);
+    if open {
+        shown().store(false, Ordering::Relaxed);
+    }
+}
+
 /// A box's characters in a line, and lines.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Shape {
@@ -326,6 +336,57 @@ fn painted(
         for i in 1..scale as usize {
             out.copy_within(top..top + pitch, top + i * pitch);
         }
+    }
+    out
+}
+
+fn console_palette(format: DXGI_FORMAT) -> Option<[&'static [u8]; 6]> {
+    Some(match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM => [
+            &[0x10, 0x12, 0x18, 0xFF], &[0xE8, 0xEC, 0xF2, 0xFF],
+            &[0x72, 0xC8, 0xFF, 0xFF], &[0x82, 0xE0, 0xA8, 0xFF],
+            &[0xFF, 0xC4, 0x72, 0xFF], &[0xFF, 0x82, 0x82, 0xFF],
+        ],
+        DXGI_FORMAT_B8G8R8A8_UNORM => [
+            &[0x18, 0x12, 0x10, 0xFF], &[0xF2, 0xEC, 0xE8, 0xFF],
+            &[0xFF, 0xC8, 0x72, 0xFF], &[0xA8, 0xE0, 0x82, 0xFF],
+            &[0x72, 0xC4, 0xFF, 0xFF], &[0x82, 0x82, 0xFF, 0xFF],
+        ],
+        _ => return None,
+    })
+}
+
+fn console_ink(line: &str, index: usize) -> usize {
+    if line.starts_with("ERROR") || line.contains("FAILED") { 5 }
+    else if line.starts_with("WARN") { 4 }
+    else if line.starts_with("YET ANOTHER") || line.starts_with("CONSOLE ")
+        || line.starts_with("RUNTIME LOG") || line.starts_with("Y:\\") || line.starts_with("---") { 2 }
+    else if (3..=5).contains(&index) || line.starts_with("INFO") { 3 }
+    else { 1 }
+}
+
+fn painted_console(
+    lines: &[String], shape: Shape, scale: u32, format: DXGI_FORMAT,
+    fallback: [&[u8]; 2], pitch: usize,
+) -> Vec<u8> {
+    let Some(palette) = console_palette(format) else {
+        return painted(lines, shape, scale, fallback, pitch);
+    };
+    let (width, height) = size(shape, scale);
+    let bytes = palette[0].len();
+    let mut out = vec![0; pitch * height as usize];
+    for y in 0..height / scale {
+        let top = pitch * (y * scale) as usize;
+        let row = (y / CELL.1) as usize;
+        let ink = lines.get(row).map_or(1, |line| console_ink(line, row));
+        for x in 0..width / scale {
+            let colour = &palette[if lit(lines, shape, x, y) { ink } else { 0 }];
+            for i in 0..scale {
+                let at = top + (x * scale + i) as usize * bytes;
+                out[at..at + bytes].copy_from_slice(colour);
+            }
+        }
+        for i in 1..scale as usize { out.copy_within(top..top + pitch, top + i * pitch); }
     }
     out
 }
@@ -532,30 +593,41 @@ fn console_text(c: &[f64; COUNTERS], ms: f64, host: &Host) -> Vec<String> {
             state.output.iter().cloned().collect::<Vec<_>>(),
         )
     };
-    let events = victory_core::logging::recent_warnings(6);
+    let events = victory_core::logging::recent_warnings(5);
     let mut lines = vec![
-        "VICTORY DEVELOPER CONSOLE  |  F8 CLOSE".to_owned(),
-        status[0].clone(),
-        status[1].clone(),
-        status[2].clone(),
-        "RECENT RUNTIME WARNINGS / ERRORS".to_owned(),
+        "YET ANOTHER VI   /   DEVELOPER CONSOLE                                           F8 CLOSE".to_owned(),
+        "CONSOLE     GAME     PERFORMANCE     NETWORK     UI SCALE".to_owned(),
+        "--------------------------------------------------------------------------------------------------------------------------------------------------".to_owned(),
+        format!("FPS {fps:.1}     FRAME {ms:.1} MS     LONGEST {:.1} MS     DRAWS {:.0}     DROPPED {:.0}", ms, c[10], c[8]),
+        format!("GPU BUSY {:.1} MS     COPY {:.1} MS     VRAM {:.1}/{:.1} GB     SHARED {:.1} GB", (ms - c[1] / 1e3).max(0.0), c[5] / 1e3, gb(used), gb(budget), gb(shared)),
+        format!("COMMIT {:.1} GB     RESIDENT {:.1} GB     {}", gb(private), gb(working), status[2].trim()),
+        "--------------------------------------------------------------------------------------------------------------------------------------------------".to_owned(),
+        "RUNTIME LOG   /   RECENT WARNINGS AND ERRORS".to_owned(),
     ];
     if events.is_empty() {
-        lines.push("NO WARNINGS OR ERRORS RECORDED".to_owned());
+        lines.push("INFO   NO WARNINGS OR ERRORS RECORDED".to_owned());
     } else {
-        lines.extend(events.iter().map(|event| console_line(event)));
+        lines.extend(events.iter().map(|event| {
+            let event = console_line(event);
+            if event.contains("ERROR") || event.contains("FAILED") {
+                format!("ERROR  {event}")
+            } else {
+                format!("WARN   {event}")
+            }
+        }));
     }
-    lines.push("COMMAND OUTPUT".to_owned());
+    lines.push("COMMAND HISTORY".to_owned());
     lines.extend(
         output
             .iter()
             .rev()
-            .take(6)
+        .take(3)
             .rev()
             .map(|line| console_line(line)),
     );
-    lines.push(format!("> {input}_"));
-    lines.push("ENTER RUN  UP/DOWN HISTORY  ESC CLOSE  TYPE HELP".to_owned());
+    lines.push("--------------------------------------------------------------------------------------------------------------------------------------------------".to_owned());
+    lines.push(format!("Y:> {input}_"));
+    lines.push("ENTER RUN     UP/DOWN HISTORY     ESC CLOSE     HELP: STATUS, FPS, MEMORY, WARNINGS, CLEAR, VERSION".to_owned());
     lines.resize(CONSOLE_LINES as usize, String::new());
     lines.truncate(CONSOLE_LINES as usize);
     lines
@@ -633,7 +705,11 @@ impl Buffers {
         let Some(colours) = colours(self.format) else {
             return;
         };
-        let picture = painted(lines, self.shape, self.scale, colours, self.pitch as usize);
+        let picture = if self.shape == DEV_CONSOLE {
+            painted_console(lines, self.shape, self.scale, self.format, colours, self.pitch as usize)
+        } else {
+            painted(lines, self.shape, self.scale, colours, self.pitch as usize)
+        };
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe {
@@ -746,13 +822,6 @@ impl Panel {
                 shown().store(true, Ordering::Relaxed);
             } else {
                 shown().fetch_xor(true, Ordering::Relaxed);
-            }
-        }
-        if pressed(VK_F8) {
-            let open = !console_shown().load(Ordering::Relaxed);
-            console_shown().store(open, Ordering::Relaxed);
-            if open {
-                shown().store(false, Ordering::Relaxed);
             }
         }
         let console = console_shown().load(Ordering::Relaxed);

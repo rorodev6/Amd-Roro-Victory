@@ -361,6 +361,13 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == wm::WM_KEYDOWN && wparam as u16 == 0x77 {
+        // Bit 30 marks key auto-repeat; toggle once for each physical press.
+        if lparam & (1 << 30) == 0 {
+            victory_gpu::dev_console_toggle();
+        }
+        return 0;
+    }
     if victory_gpu::DEV_CONSOLE_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
         if message == wm::WM_CHAR {
             if let Some(character) = char::from_u32(wparam as u32) {
@@ -374,9 +381,6 @@ extern "system" fn window_proc(
                 return 0;
             }
         }
-    }
-    if message == wm::WM_KEYDOWN && wparam as u16 == 0x77 {
-        return 0;
     }
     if message == wm::WM_SETFOCUS {
         english_input();

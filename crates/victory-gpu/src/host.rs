@@ -4253,6 +4253,9 @@ pub(crate) fn dev_console_char(character: char) {
 pub(crate) fn dev_console_key(key: u16) {
     panel::dev_console_key(key);
 }
+pub(crate) fn dev_console_toggle() {
+    panel::dev_console_toggle();
+}
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;

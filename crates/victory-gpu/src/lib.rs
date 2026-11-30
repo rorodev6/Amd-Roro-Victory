@@ -67,6 +67,10 @@ pub fn dev_console_key(key: u16) {
     host::dev_console_key(key);
 }
 #[cfg(windows)]
+pub fn dev_console_toggle() {
+    host::dev_console_toggle();
+}
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;
