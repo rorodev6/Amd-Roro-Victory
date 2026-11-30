@@ -4,6 +4,7 @@ A Windows fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVI
 
 - **F3** opens the settings overlay. Arrows navigate and change values. Esc closes it.
 - **F1** toggles the performance overlay.
+- The keyboard stand-in pad follows the active Windows keyboard layout: WASD on QWERTY, ZQSD on AZERTY. Space maps to Xbox X (jump); either Shift maps to Xbox A (sprint). Mouse capture is enabled by default and can be turned off from F3. If layout detection does not match a remapped keyboard, set `VICTORY_KEYBOARD_LAYOUT=azerty` or `qwerty` before launching; `auto` (the default) follows the game's active Windows layout.
 - The renderer defaults to balanced GPU relay, waits for texture uploads and gives pending textures more time to catch up. These changes target stray triangles and texture flicker. They may cost performance.
 - You can adjust streaming, texture replacement and the VRAM budget from F3. Choose **Save for next start** to apply restart-only options on the next launch.
 

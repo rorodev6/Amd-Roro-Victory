@@ -641,7 +641,7 @@ impl Menu {
         }
     }
 
-    /// Starts the launcher again in a new console, a few seconds on, and ends this run.
+    /// Starts the launcher again in a new console after this process exits.
     /// `preload`: the launcher makes every shader first (`VICTORY_PRELOAD=1`, for that start alone).
     fn restart(&mut self, preload: bool) {
         let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
@@ -654,13 +654,24 @@ impl Menu {
         // `--preload`, the script's `-Preload`: the script's flag given to victory.exe was refused,
         // and the window closed before it could be read, 2026-11-27). A launcher that fails keeps
         // its window until Enter.
+        let parent = std::process::id();
+        let preload_command = if preload { "$env:VICTORY_PRELOAD='1'; " } else { "" };
         let command = format!(
-            "Start-Sleep 3; {}& '{play}' {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
-            if preload { "$env:VICTORY_PRELOAD='1'; " } else { "" }
+            "$ErrorActionPreference='Stop'; try {{ \
+                $previous = Get-Process -Id {parent} -ErrorAction SilentlyContinue; \
+                if ($previous) {{ Wait-Process -InputObject $previous -Timeout 30 }}; \
+                Remove-Item Env:VICTORY_MENU_CONSOLE,Env:VICTORY_MENU_RES -ErrorAction SilentlyContinue; \
+                {preload_command}& '{play}' {args}; \
+                if ($LASTEXITCODE -ne 0) {{ throw ('Launcher exited with code ' + $LASTEXITCODE) }} \
+            }} catch {{ \
+                $message = 'Restart failed: ' + $_; Write-Host $message -ForegroundColor Red; \
+                if ($env:VICTORY_LOG_FILE) {{ Add-Content -LiteralPath $env:VICTORY_LOG_FILE -Value $message -ErrorAction SilentlyContinue }}; \
+                Read-Host 'Press Enter to close this window'; exit 1 \
+            }}"
         );
-        match new_console(&format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"", command.replace('"', "\\\""))) {
+        match new_console(&format!("powershell.exe -NoProfile -Command \"{}\"", command.replace('"', "\\\""))) {
             Ok(()) => {
-                tracing::info!(command, preload, "settings menu: restarting");
+                tracing::info!(preload, parent, "settings menu: restarting");
                 // Ended at once: std::process::exit runs the DLLs' unloading, which with
                 // Streamline loaded did not come back (a windowless leftover process).
                 // SAFETY: this process, with nothing of its own left to save.

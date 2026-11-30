@@ -81,8 +81,9 @@ const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
+/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C. Space produces
+/// Xbox X (jump); either Shift produces Xbox A (sprint).
+const FALLBACK_BUTTONS: [(u8, u32); 17] = [
     (0x1B, MENU), // Esc
     (0x09, VIEW), // Tab
     (0x0D, A),    // Enter
@@ -97,7 +98,17 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'E', RIGHT_SHOULDER),
     (b'F', LEFT_STICK),
     (b'H', RIGHT_STICK),
+    (0x20, X), // Space: jump
+    (0xA0, A), // Left Shift: sprint
+    (0xA1, A), // Right Shift: sprint
 ];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum KeyboardLayout {
+    #[default]
+    Qwerty,
+    Azerty,
+}
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
@@ -163,11 +174,14 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    fn keyboard_layout(&mut self) -> KeyboardLayout {
+        KeyboardLayout::Qwerty
+    }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
+fn fallback(keys: &[KeyState], layout: KeyboardLayout) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -178,15 +192,57 @@ fn fallback(keys: &[KeyState]) -> PadState {
     PadState {
         buttons: FALLBACK_BUTTONS
             .iter()
+            .map(|&(vk, bit)| {
+                let vk = if layout == KeyboardLayout::Azerty && vk == b'Q' {
+                    b'A'
+                } else {
+                    vk
+                };
+                (vk, bit)
+            })
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
+        // AZERTY uses ZQSD for movement, so keep the trigger on W there.
+        left_trigger: on(if layout == KeyboardLayout::Azerty {
+            b'W'
+        } else {
+            b'Z'
+        }),
         right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
+        left_x: on(b'D')
+            - on(if layout == KeyboardLayout::Azerty {
+                b'Q'
+            } else {
+                b'A'
+            }),
+        left_y: on(if layout == KeyboardLayout::Azerty {
+            b'Z'
+        } else {
+            b'W'
+        }) - on(b'S'),
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
     }
+}
+
+fn keyboard_keys(keys: &[KeyState], layout: KeyboardLayout) -> Vec<KeyState> {
+    keys.iter()
+        .copied()
+        .map(|mut key| {
+            if layout == KeyboardLayout::Azerty {
+                // Normalize the four movement positions so games with fixed
+                // QWERTY WASD bindings also respond to the French ZQSD keys.
+                key.virtual_key = match key.virtual_key {
+                    b'Z' => b'W',
+                    b'Q' => b'A',
+                    b'W' => b'Z',
+                    b'A' => b'Q',
+                    vk => vk,
+                };
+            }
+            key
+        })
+        .collect()
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -504,12 +560,14 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse) = {
+        let (pads, keys, mouse, layout) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys(), source.mouse())
+            let keys = source.keys();
+            let layout = source.keyboard_layout();
+            (pads, keys, source.mouse(), layout)
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse);
+        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse, layout);
         self.deliver(events);
     }
 
@@ -556,23 +614,36 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         mouse: Option<MouseState>,
+        layout: KeyboardLayout,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(fallback(&keys, layout), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
-            self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+            self.update(
+                devices,
+                KEYBOARD,
+                Some(Value::Keys(keyboard_keys(&keys, layout))),
+                now,
+                &mut events,
+            );
             return events;
         }
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys, layout)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        self.update(
+            devices,
+            KEYBOARD,
+            Some(Value::Keys(keyboard_keys(&keys, layout))),
+            now,
+            &mut events,
+        );
         events
     }
 
@@ -1206,7 +1277,8 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MAPVK_VK_TO_VSC_EX,
+        MapVirtualKeyExW, MapVirtualKeyW,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1354,6 +1426,43 @@ mod host {
                     ..Default::default()
                 })
                 .collect()
+        }
+
+        fn keyboard_layout(&mut self) -> KeyboardLayout {
+            static OVERRIDE: std::sync::OnceLock<Option<KeyboardLayout>> = std::sync::OnceLock::new();
+            if let Some(layout) = *OVERRIDE.get_or_init(|| {
+                match std::env::var("VICTORY_KEYBOARD_LAYOUT")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "azerty" | "fr" | "fr-fr" => Some(KeyboardLayout::Azerty),
+                    "qwerty" | "en" | "en-us" => Some(KeyboardLayout::Qwerty),
+                    _ => None,
+                }
+            }) {
+                return layout;
+            }
+
+            // Read the active foreground thread layout so switching FR/EN in
+            // Windows takes effect without changing the user's input language.
+            let mut process = 0;
+            // SAFETY: foreground-window metadata and layout are read-only.
+            let (thread, layout) = unsafe {
+                let thread = GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
+                (thread, GetKeyboardLayout(thread))
+            };
+            if thread == 0 || layout.is_null() {
+                return KeyboardLayout::Qwerty;
+            }
+            // The QWERTY W key is scan code 0x11; on AZERTY it maps to VK_Z.
+            // SAFETY: mapping one scan code through the active keyboard layout.
+            if unsafe { MapVirtualKeyExW(0x11, MAPVK_VSC_TO_VK_EX, layout) } as u8 == b'Z' {
+                KeyboardLayout::Azerty
+            } else {
+                KeyboardLayout::Qwerty
+            }
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -1856,6 +1965,55 @@ mod tests {
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+    }
+
+    #[test]
+    fn azerty_uses_zqsd_for_movement_without_losing_the_w_trigger() {
+        let keys = [key(b'Z'), key(b'Q'), key(b'S'), key(b'D'), key(b'W')];
+        let pad = fallback(&keys, KeyboardLayout::Azerty);
+        assert_eq!((pad.left_x, pad.left_y), (0.0, 0.0));
+        assert_eq!(pad.left_trigger, 1.0);
+
+        assert_eq!(fallback(&[key(b'Z')], KeyboardLayout::Azerty).left_y, 1.0);
+        assert_eq!(fallback(&[key(b'Q')], KeyboardLayout::Azerty).left_x, -1.0);
+        assert_eq!(fallback(&[key(b'S')], KeyboardLayout::Azerty).left_y, -1.0);
+        assert_eq!(fallback(&[key(b'D')], KeyboardLayout::Azerty).left_x, 1.0);
+    }
+
+    #[test]
+    fn space_and_shift_drive_the_title_jump_sprint_button() {
+        assert_ne!(fallback(&[key(0x20)], KeyboardLayout::Qwerty).buttons & X, 0);
+        assert_ne!(fallback(&[key(0x20)], KeyboardLayout::Azerty).buttons & X, 0);
+        for vk in [0xA0, 0xA1] {
+            assert_ne!(fallback(&[key(vk)], KeyboardLayout::Qwerty).buttons & A, 0);
+            assert_ne!(fallback(&[key(vk)], KeyboardLayout::Azerty).buttons & A, 0);
+        }
+        assert_eq!(fallback(&[key(0x20)], KeyboardLayout::Qwerty).buttons & A, 0);
+        assert_eq!(fallback(&[key(0xA0)], KeyboardLayout::Qwerty).buttons & X, 0);
+        assert_eq!(fallback(&[key(0xA1)], KeyboardLayout::Qwerty).buttons & X, 0);
+        assert_eq!(fallback(&[key(0x20), key(0xA0)], KeyboardLayout::Qwerty).buttons & (A | X), A | X);
+        assert_eq!(fallback(&[key(0x20), key(0xA1)], KeyboardLayout::Azerty).buttons & (A | X), A | X);
+    }
+
+    #[test]
+    fn qwerty_keeps_wasd_and_z_trigger() {
+        let pad = fallback(&[key(b'W'), key(b'A'), key(b'Z')], KeyboardLayout::Qwerty);
+        assert_eq!((pad.left_x, pad.left_y), (-1.0, 1.0));
+        assert_eq!(pad.left_trigger, 1.0);
+    }
+
+    #[test]
+    fn azerty_keyboard_readings_normalize_wasd_but_keep_physical_scan_codes() {
+        let input = [key(b'Z'), key(b'Q'), key(b'W'), key(b'A')];
+        let output = keyboard_keys(&input, KeyboardLayout::Azerty);
+        assert_eq!(
+            output.iter().map(|key| key.virtual_key).collect::<Vec<_>>(),
+            b"WAZQ"
+        );
+        assert_eq!(
+            output.iter().map(|key| key.scan_code).collect::<Vec<_>>(),
+            input.iter().map(|key| key.scan_code).collect::<Vec<_>>());
+        assert_eq!(keyboard_keys(&input, KeyboardLayout::Qwerty), input);
     }
 
     #[test]

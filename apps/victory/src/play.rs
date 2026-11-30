@@ -69,6 +69,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_UPLOAD_AHEAD", "1"),
     ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_MAP_THREADS", "1"),
+    // Keep camera input active by default; F3 can still opt out explicitly.
+    ("VICTORY_MOUSE_CAPTURE", "1"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
     // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
     ("VICTORY_TEXSPK_PASS_MS", "8"),
@@ -150,6 +152,7 @@ const KEPT: &[&str] = &[
     "VICTORY_DATA_DIR",
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_FIDELITYFX_DIR",
+    "VICTORY_KEYBOARD_LAYOUT",
     "VICTORY_LOG",
 ];
 
@@ -157,6 +160,12 @@ const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
+
+fn preference<'a>(environment: Option<&'a str>, saved: Option<&'a str>, valid: &[&str]) -> Option<&'a str> {
+    environment
+        .filter(|value| valid.contains(value))
+        .or_else(|| saved.filter(|value| valid.contains(value)))
+}
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
@@ -307,8 +316,14 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 /// `streamline`: the folder with NVIDIA's files, if there is one.
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
-    let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
+    // Explicit environment choices are useful for one-off A/B launches and
+    // must be able to override the F3 values saved for later starts.
+    let console_env = std::env::var("VICTORY_MENU_CONSOLE").ok();
+    let resolution_env = std::env::var("VICTORY_MENU_RES").ok();
+    let series_s = preference(console_env.as_deref(), saved("VICTORY_MENU_CONSOLE"), &["series-x", "series-s"])
+        .map_or(o.series_s, |c| c == "series-s");
+    let res = preference(resolution_env.as_deref(), saved("VICTORY_MENU_RES"), &RESOLUTIONS)
+        .unwrap_or(&o.res);
     let dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
     let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
@@ -1142,9 +1157,17 @@ mod tests {
         // frame generation ready, off, with a little memory held back for it
         assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
+        assert_eq!(get("VICTORY_MOUSE_CAPTURE"), Some("1"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
+    }
+
+    #[test]
+    fn one_off_profile_overrides_saved_console_and_resolution() {
+        assert_eq!(preference(Some("series-s"), Some("series-x"), &["series-x", "series-s"]), Some("series-s"));
+        assert_eq!(preference(Some("bad"), Some("series-x"), &["series-x", "series-s"]), Some("series-x"));
+        assert_eq!(preference(None, Some("1080to1440"), &RESOLUTIONS), Some("1080to1440"));
     }
 
     #[test]
