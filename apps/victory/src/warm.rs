@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,13 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+pub fn run(
+    jobs: Option<usize>,
+    limit: Option<usize>,
+    again: bool,
+    used: bool,
+    these: Option<String>,
+) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
         return make(&dir, &these);
@@ -42,8 +48,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // 5060 Ti while the runs played on the RTX 5070 beside it: black parts in
     // the picture where the 5070 had not made a pipeline yet).
     let fingerprint = {
-        let program = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let card = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
+        let program = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let card = victory_shader::emit::host::hardware_adapter()
+            .map(|(_, name, _)| name)
+            .unwrap_or_default();
         let mut h = blake3::Hasher::new();
         h.update(known::fingerprint().as_bytes());
         h.update(program.as_bytes());
@@ -88,18 +98,45 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
     let next = AtomicUsize::new(0);
     let completed = Arc::new(AtomicUsize::new(0));
-    let _progress = crate::progress::Heartbeat::start("pipeline warm-up", Arc::clone(&completed), Some(all.len()));
+    let _progress = crate::progress::Heartbeat::start(
+        "pipeline warm-up",
+        Arc::clone(&completed),
+        Some(all.len()),
+    );
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
-    let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
+    let infrastructure = Mutex::new(None::<String>);
+    let stop = AtomicBool::new(false);
+    let done_out = Mutex::new(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&done_file)?,
+    );
     // (Read back by the runs: these are made beside the others, not before.)
-    let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
-    let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
+    let slow_out = Mutex::new(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("slow-pipelines.txt"))?,
+    );
+    let bad_out = Mutex::new(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&bad_file)?,
+    );
     std::thread::scope(|s| {
         for _ in 0..jobs.min(chunks.len()) {
             s.spawn(|| {
-                while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                while !stop.load(Ordering::Relaxed) {
+                    let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let mut rest = chunk;
-                    while !rest.is_empty() {
+                    while !rest.is_empty() && !stop.load(Ordering::Relaxed) {
                         let (made, ended) = child(rest, |n, ms, there| {
                             if ms >= SLOW_MS {
                                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
@@ -110,19 +147,29 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             let count = state.0.len();
                             completed.fetch_add(1, Ordering::Relaxed);
                             if count % 1000 == 0 {
-                                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                                println!(
+                                    "{count} of {}, {:.0} s",
+                                    all.len(),
+                                    began.elapsed().as_secs_f64()
+                                );
                             }
                             drop(state);
                             let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
                         });
                         rest = &rest[made.min(rest.len())..];
                         match (ended, rest.split_first()) {
-                            (Some(why), Some((&n, after))) => {
+                            (Some(ChildFailure::Pipeline(why)), Some((&n, after))) => {
                                 // The one it was at.
                                 println!("pipeline {n} {}: {why}", keys[n]);
                                 let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
                                 lock(&state).2 += 1;
                                 rest = after;
+                            }
+                            (Some(ChildFailure::Infrastructure(why)), _) => {
+                                println!("pipeline worker stopped; pending work remains: {why}");
+                                *lock(&infrastructure) = Some(why);
+                                stop.store(true, Ordering::Relaxed);
+                                return;
                             }
                             _ => break,
                         }
@@ -131,9 +178,20 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             });
         }
     });
+    if let Some(why) = infrastructure
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+    {
+        anyhow::bail!("pipeline warm-up stopped before all work completed: {why}");
+    }
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
-    let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
+    let at = |q: f64| {
+        times
+            .get((times.len() as f64 * q) as usize)
+            .copied()
+            .unwrap_or(0.0)
+    };
     println!(
         "{} made in {:.0} s ({refused} have no host pipeline, {crashed} ended their process); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
         times.len(),
@@ -160,10 +218,18 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     known::use_library(cfg.cache_subdir("shaders")?);
     let keys = known::keys(&dir);
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
-    let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
+    let (bad, early, slow) = (
+        read("warm-bad.txt"),
+        read("early-pipelines.txt"),
+        read("slow-pipelines.txt"),
+    );
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
     let early: HashSet<&str> = early.lines().collect();
-    let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
+    let slow: HashSet<&str> = slow
+        .lines()
+        .filter_map(|l| l.split(' ').next())
+        .filter(|k| !k.is_empty())
+        .collect();
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
@@ -171,12 +237,21 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
-    let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3).max(1);
-    println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
+    let threads = jobs
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3)
+        .max(1);
+    println!(
+        "into the pipeline library: {} pipelines (loading and slow ones), {threads} threads",
+        all.len()
+    );
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let completed = Arc::new(AtomicUsize::new(0));
-    let _progress = crate::progress::Heartbeat::start("pipeline library", Arc::clone(&completed), Some(all.len()));
+    let _progress = crate::progress::Heartbeat::start(
+        "pipeline library",
+        Arc::clone(&completed),
+        Some(all.len()),
+    );
     std::thread::scope(|s| {
         for t in 0..threads {
             let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
@@ -189,7 +264,10 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
                     completed.fetch_add(1, Ordering::Relaxed);
                     if n.is_multiple_of(500) {
-                        println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
+                        println!(
+                            "{n} of {total} in the library, {:.0} s",
+                            began.elapsed().as_secs_f64()
+                        );
                     }
                 });
             });
@@ -209,10 +287,17 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ChildFailure {
+    Pipeline(String),
+    Infrastructure(String),
+}
+
 /// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
-    let list: Vec<String> = these.iter().map(usize::to_string).collect();
-    let spawned = std::env::current_exe().and_then(|exe| {
+fn child(these: &[usize], each: impl FnMut(usize, f64, bool)) -> (usize, Option<ChildFailure>) {
+    child_with(these, each, || {
+        let list: Vec<String> = these.iter().map(usize::to_string).collect();
+        let exe = std::env::current_exe()?;
         use std::os::windows::process::CommandExt;
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
         Command::new(exe)
@@ -222,14 +307,40 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
             .stderr(Stdio::null())
             .creation_flags(IDLE_PRIORITY_CLASS)
             .spawn()
-    });
-    let Ok(mut process) = spawned else { return (these.len(), None) };
-    let Some(out) = process.stdout.take() else { return (these.len(), None) };
+    })
+}
+
+fn child_with(
+    these: &[usize],
+    mut each: impl FnMut(usize, f64, bool),
+    spawn: impl FnOnce() -> std::io::Result<std::process::Child>,
+) -> (usize, Option<ChildFailure>) {
+    let mut process = match spawn() {
+        Ok(process) => process,
+        Err(error) => {
+            return (
+                0,
+                Some(ChildFailure::Infrastructure(format!(
+                    "worker spawn failed: {error}"
+                ))),
+            );
+        }
+    };
+    let Some(out) = process.stdout.take() else {
+        let _ = process.kill();
+        let _ = process.wait();
+        return (
+            0,
+            Some(ChildFailure::Infrastructure(
+                "worker stdout pipe was unavailable".to_owned(),
+            )),
+        );
+    };
     let process = Mutex::new(process);
     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
     let hung = AtomicBool::new(false);
     let mut made = 0;
-    std::thread::scope(|s| {
+    let output_error = std::thread::scope(|s| {
         s.spawn(|| {
             while !over.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(500));
@@ -240,35 +351,113 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
                 }
             }
         });
-        for line in BufReader::new(out).lines().map_while(Result::ok) {
+        let mut output_error = None;
+        for line in BufReader::new(out).lines() {
+            let line = match line {
+                Ok(line) => line,
+                Err(error) => {
+                    let _ = lock(&process).kill();
+                    output_error = Some(format!("worker output read failed: {error}"));
+                    break;
+                }
+            };
             *lock(&heard) = Instant::now();
             let mut words = line.split(' ');
             if words.next() == Some("made")
                 && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
                 && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
             {
+                if these.get(made) != Some(&n) {
+                    let _ = lock(&process).kill();
+                    output_error = Some(format!("worker reported unexpected pipeline {n}"));
+                    break;
+                }
                 made += 1;
                 each(n, ms, there == "1");
             }
         }
         over.store(true, Ordering::Relaxed);
+        output_error
     });
     let status = lock(&process).wait();
-    let well = status.as_ref().is_ok_and(|s| s.success());
-    if well {
-        return (these.len(), None);
+    if let Some(error) = output_error {
+        return (made, Some(ChildFailure::Infrastructure(error)));
+    }
+    let status = match status {
+        Ok(status) => status,
+        Err(error) => {
+            return (
+                made,
+                Some(ChildFailure::Infrastructure(format!(
+                    "worker wait failed: {error}"
+                ))),
+            );
+        }
+    };
+    if status.success() {
+        let failure = (made != these.len()).then(|| {
+            ChildFailure::Infrastructure(format!(
+                "worker exited successfully after reporting {made} of {} pipelines",
+                these.len()
+            ))
+        });
+        return (made, failure);
     }
     let why = if hung.load(Ordering::Relaxed) {
         format!("hung for {} s", LONGEST.as_secs())
     } else {
-        status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
+        format!("{status}")
     };
-    (made, Some(why))
+    (made, Some(ChildFailure::Pipeline(why)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChildFailure, child_with};
+
+    #[test]
+    fn worker_spawn_failure_preserves_the_entire_batch() {
+        let (processed, failure) = child_with(
+            &[3, 5, 8],
+            |_, _, _| {},
+            || Err(std::io::Error::other("worker unavailable")),
+        );
+
+        assert_eq!(processed, 0);
+        assert_eq!(
+            failure,
+            Some(ChildFailure::Infrastructure(
+                "worker spawn failed: worker unavailable".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn worker_success_without_output_preserves_the_entire_batch() {
+        use std::process::{Command, Stdio};
+
+        let (processed, failure) = child_with(
+            &[3, 5, 8],
+            |_, _, _| panic!("no pipeline was reported"),
+            || Command::new("cmd.exe").args(["/d", "/c", "exit 0"]).stdout(Stdio::piped()).spawn(),
+        );
+
+        assert_eq!(processed, 0);
+        assert_eq!(
+            failure,
+            Some(ChildFailure::Infrastructure(
+                "worker exited successfully after reporting 0 of 3 pipelines".to_owned()
+            ))
+        );
+    }
 }
 
 /// What such a process does.
 fn make(dir: &Path, these: &str) -> Result<()> {
-    let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
+    let these: Vec<usize> = these
+        .split(',')
+        .map(|n| n.parse().context("--these"))
+        .collect::<Result<_>>()?;
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
