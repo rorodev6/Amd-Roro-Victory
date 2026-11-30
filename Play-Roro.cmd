@@ -19,6 +19,7 @@ if not exist "%RoroWindowLauncher%" (
 )
 
 if not defined VICTORY_GAME_EXE if exist "%~dp0roro-game-path.txt" set /p "VICTORY_GAME_EXE="<"%~dp0roro-game-path.txt"
+if not defined VICTORY_GAME_EXE if exist "%~dp0..\..\game\game_scarlett_master.exe" set "VICTORY_GAME_EXE=%~dp0..\..\game\game_scarlett_master.exe"
 if not defined VICTORY_GAME_EXE if exist "%~dp0..\GTA6\game_scarlett_master.exe" set "VICTORY_GAME_EXE=%~dp0..\GTA6\game_scarlett_master.exe"
 if not defined VICTORY_GAME_EXE (
   echo Paste the game folder or the full path to game_scarlett_master.exe.
@@ -33,8 +34,8 @@ if not exist "!VICTORY_GAME_EXE!" goto missing_game
 for %%I in ("!VICTORY_GAME_EXE!") do if /i not "%%~nxI"=="game_scarlett_master.exe" goto missing_game
 
 setlocal DisableDelayedExpansion
-rem Keep generated images, logs, and saves in the existing C: runtime home.
-set "VICTORY_HOME=%USERPROFILE%\Documents\Codex\tools\victory-roro"
+rem Keep runtime data beside the game when this checkout is under gta_6\work.
+if not defined VICTORY_HOME if exist "%~dp0..\..\runtime-tests\victory-roro\" for %%I in ("%~dp0..\..\runtime-tests\victory-roro") do set "VICTORY_HOME=%%~fI"
 set "VICTORY_FULLSCREEN=1"
 "%RoroWindowLauncher%" play "%VICTORY_GAME_EXE%" --series-s --low-memory --dlss off --no-framegen-ready --fps 30 %*
 exit /b %errorlevel%

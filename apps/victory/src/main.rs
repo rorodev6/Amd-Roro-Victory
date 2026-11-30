@@ -469,8 +469,8 @@ fn run_cli() -> Result<()> {
         // (Read before `prepare` clears the `VICTORY_...` variables: the menu's restart sets it.)
         let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
         let done = play::prepare(options).and_then(|ready| {
-            if preload {
-                play::preload(&ready.exe);
+            if preload || options.warm_startup {
+                play::preload(&ready.exe, !preload);
             }
             victory_core::logging::init("info");
             // F3's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.

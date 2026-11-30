@@ -218,6 +218,9 @@ pub(crate) struct Play {
     /// F3 menu's "PRELOAD SHADERS" does): a while, maybe long.
     #[arg(long)]
     pub(crate) preload: bool,
+    /// Before launch, warm at most 128 pipelines seen during previous starts.
+    #[arg(long, conflicts_with = "preload")]
+    pub(crate) warm_startup: bool,
 }
 
 /// What a preload is, said before it begins.
@@ -234,23 +237,46 @@ pub(crate) fn explain_preload() {
 
 /// Runs `victory preload` over the title's folder with this start's settings
 /// (the translations depend on them), then lets the start go on, whatever came of it.
-pub(crate) fn preload(exe: &Path) {
+pub(crate) fn preload(exe: &Path, startup_only: bool) {
+    use std::process::{Command, Stdio};
+
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
+    let phase = if startup_only { "startup pipeline warm-up" } else { "full shader preload" };
+    let log = std::env::var_os("VICTORY_LOG_FILE");
+    let log_event = |message: &str| {
+        println!("{message}");
+        if let Some(path) = &log
+            && let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path)
+        {
+            let _ = writeln!(file, "{message}");
+        }
+    };
+    log_event(&format!("[PRELOAD] Starting {phase}."));
     let done = std::env::current_exe().and_then(|program| {
-        std::process::Command::new(program)
-            .arg("preload")
-            .arg(&folder)
-            // Its own lines in this window; the start's log is the title's.
-            .env_remove("VICTORY_LOG_FILE")
-            .status()
+        let mut child = Command::new(program);
+        if startup_only {
+            child.args(["warm", "--used", "--jobs", "2", "--limit", "128"]);
+        } else {
+            child.arg("preload").arg(&folder);
+        }
+        // The separate developer console follows the log even in a windowed launch.
+        child.env_remove("VICTORY_LOG_FILE");
+        if let Some(path) = &log
+            && let Ok(stdout) = std::fs::OpenOptions::new().append(true).open(path)
+            && let Ok(stderr) = stdout.try_clone()
+        {
+            child.stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
+        }
+        child.status()
     });
     let minutes = began.elapsed().as_secs_f64() / 60.0;
-    match done {
-        Ok(s) if s.success() => println!("Shaders preloaded in {minutes:.1} min. Starting the game."),
-        Ok(s) => println!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game."),
-        Err(e) => println!("The preload did not start ({e}). Starting the game."),
-    }
+    let message = match done {
+        Ok(status) if status.success() => format!("[PRELOAD] {phase} finished in {minutes:.1} min. Starting the game."),
+        Ok(status) => format!("[PRELOAD] {phase} stopped ({status}) after {minutes:.1} min. Starting the game."),
+        Err(error) => format!("[PRELOAD] {phase} could not start: {error}. Starting the game."),
+    };
+    log_event(&message);
 }
 
 /// `%LOCALAPPDATA%\victory`, or the folder `VICTORY_HOME` names.
@@ -342,6 +368,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+    for key in ["VICTORY_FULLSCREEN", "VICTORY_FULLSCREEN_RES", "VICTORY_WINDOW_MAX"] {
+        if let Ok(value) = std::env::var(key) {
+            set(key, &value);
+        }
+    }
     if !series_s {
         match res {
             "1440" => set("VICTORY_NATIVE_1440P", "1"),
@@ -1042,6 +1073,7 @@ mod tests {
             low_memory: false,
             more: Vec::new(),
             preload: false,
+            warm_startup: false,
         }
     }
 

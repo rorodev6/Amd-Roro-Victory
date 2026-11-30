@@ -14,7 +14,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
@@ -109,16 +109,46 @@ fn fullscreen(hwnd: HWND) {
     }
     // SAFETY: this thread owns the newly created top-level window.
     unsafe {
-        let (width, height) = std::env::var("VICTORY_FULLSCREEN_RES")
-            .ok().as_deref().and_then(parse_window_limit)
-            .unwrap_or_else(|| (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)));
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let area = if GetMonitorInfoW(monitor, &mut info) != 0 {
+            info.rcMonitor
+        } else {
+            RECT {
+                left: 0, top: 0,
+                right: wm::GetSystemMetrics(wm::SM_CXSCREEN),
+                bottom: wm::GetSystemMetrics(wm::SM_CYSCREEN),
+            }
+        };
+        let limit = std::env::var("VICTORY_FULLSCREEN_RES").ok().as_deref().and_then(parse_window_limit);
+        let Some((left, top, width, height)) = fullscreen_rect(area, limit) else { return };
         let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
         let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
         wm::SetWindowLongW(hwnd, wm::GWL_STYLE, ((style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP) as i32);
         wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, (ex & !(wm::WS_EX_CLIENTEDGE | wm::WS_EX_WINDOWEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE)) as i32);
-        wm::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, width, height,
-            wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+        if wm::SetWindowPos(hwnd, std::ptr::null_mut(), left, top, width, height,
+            wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE) != 0 {
+            tracing::info!(left, top, width, height, "borderless window fitted to monitor at 16:9");
+        }
     }
+}
+
+fn fullscreen_rect(area: RECT, limit: Option<(i32, i32)>) -> Option<(i32, i32, i32, i32)> {
+    let monitor_width = area.right.checked_sub(area.left)?;
+    let monitor_height = area.bottom.checked_sub(area.top)?;
+    let (max_width, max_height) = limit.unwrap_or((monitor_width, monitor_height));
+    // All supported output profiles use a 16:9 frame. Keep an exact ratio.
+    let scale = (monitor_width.min(max_width) / 16).min(monitor_height.min(max_height) / 9);
+    if scale <= 0 {
+        return None;
+    }
+    let (width, height) = (scale * 16, scale * 9);
+    Some((
+        area.left + (monitor_width - width) / 2,
+        area.top + (monitor_height - height) / 2,
+        width,
+        height,
+    ))
 }
 
 fn english_input() {
@@ -671,6 +701,22 @@ mod tests {
             bottom: 1440,
         };
         assert_eq!(fit_with_limit(&area, 1600, 1200, Some((1920, 1080))), (1440, 1080));
+    }
+
+    #[test]
+    fn fullscreen_rect_centers_on_ultrawide_and_secondary_monitors() {
+        let ultrawide = RECT { left: 0, top: 0, right: 3440, bottom: 1440 };
+        assert_eq!(fullscreen_rect(ultrawide, None), Some((440, 0, 2560, 1440)));
+        let secondary = RECT { left: -1920, top: 200, right: 0, bottom: 1280 };
+        assert_eq!(fullscreen_rect(secondary, None), Some((-1920, 200, 1920, 1080)));
+    }
+
+    #[test]
+    fn fullscreen_rect_preserves_16_by_9_with_a_limit_or_tall_screen() {
+        let tall = RECT { left: 0, top: 0, right: 1920, bottom: 1200 };
+        assert_eq!(fullscreen_rect(tall, None), Some((0, 60, 1920, 1080)));
+        assert_eq!(fullscreen_rect(tall, Some((1280, 720))), Some((320, 240, 1280, 720)));
+        assert_eq!(fullscreen_rect(RECT::default(), None), None);
     }
 
     #[test]
