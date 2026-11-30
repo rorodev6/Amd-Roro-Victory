@@ -36,7 +36,7 @@ setlocal DisableDelayedExpansion
 rem Keep generated images, logs, and saves in the existing C: runtime home.
 set "VICTORY_HOME=%USERPROFILE%\Documents\Codex\tools\victory-roro"
 set "VICTORY_FULLSCREEN=1"
-"%RoroWindowLauncher%" play "%VICTORY_GAME_EXE%" --series-s --low-memory --dlss off --no-framegen-ready --fps 120 %*
+"%RoroWindowLauncher%" play "%VICTORY_GAME_EXE%" --series-s --low-memory --dlss off --no-framegen-ready --fps 30 %*
 exit /b %errorlevel%
 
 :missing_game
